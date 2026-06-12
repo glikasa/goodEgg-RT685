@@ -17,4 +17,13 @@ config SEQUENCE_32BITS_REGISTERS
 	bool "ADC data sequences are on 32bits"
 	default n
 
+config TEST_WIFI_SSID
+	string "Test WiFi SSID"
+	default "TestNetwork"
+
+config TEST_WIFI_PASSWORD
+	string "Test WiFi Password"  
+	default "password"
+
 source "Kconfig.zephyr"
+rsource "src/services/Kconfig"

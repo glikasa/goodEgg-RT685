@@ -1,0 +1,1 @@
+add_subdirectory_ifdef(CONFIG_MODEM_QUECTEL_BG9XX quectel-bg9xx)

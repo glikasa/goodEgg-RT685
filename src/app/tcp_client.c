@@ -45,10 +45,12 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
     case NET_EVENT_WIFI_CONNECT_RESULT: {
         const struct wifi_status *status = (const struct wifi_status *)cb->info;
         
-        if (status->status == 0) {
+        if(status->status == 0) {
+
             LOG_INF("WiFi connected successfully!");
             k_sem_give(&wifi_connected_sem);
         } else {
+
             LOG_ERR("WiFi connection failed: %d", status->status);
         }
         break;

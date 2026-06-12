@@ -57,6 +57,7 @@ LOG_MODULE_REGISTER(esp_hosted_hal, CONFIG_WIFI_LOG_LEVEL);
 #define ESP_ADDRESS_MASK               (0x3FF)
 #define ESP_SDIO_REG_FIFO               0x1F800
 #define ESP_ADDRESS_MASK                0x1FFFF
+#define RX_BYTE_MASK                    0xFFFFF
 
 /* Host to Slave interrupt bits (0x3FF5508C) */
 #define ESP_OPEN_DATA_PATH              BIT(0)
@@ -87,26 +88,7 @@ inline static int esp_write_reg32(struct sdio_func *func1, uint32_t reg, uint32_
  */
 inline static int esp_read_reg32(struct sdio_func *func1, uint32_t addr, uint32_t *value) {
 
-    static int count = 8;
-    uint8_t data[4];
-    int ret;
-
-    ret = sdio_read_byte(func1, addr, &data[0]);
-    ret = sdio_read_byte(func1, addr + 1, &data[1]);
-    ret = sdio_read_byte(func1, addr + 2, &data[2]);
-    ret = sdio_read_byte(func1, addr + 3, &data[3]);
-    //ret = sdio_read_addr(func1, addr, data, 4);
-    if(!ret) {
-
-        *value = data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24);
-        if(-- count > 0) {
-
-        LOG_INF("Raw bytes: %02x %02x %02x %02x", 
-                ((uint8_t*)&data)[0], ((uint8_t*)&data)[1], 
-                ((uint8_t*)&data)[2], ((uint8_t*)&data)[3]);
-        }
-    }
-    return ret;
+    return sdio_read_addr(func1, addr, (uint8_t*)value, 4);
 }
 
 /**
@@ -134,7 +116,6 @@ static int esp_get_rx_buffer_count(struct sdio_func *func1, uint16_t *buf_count)
 
     uint32_t token_reg;
     int ret;
-    LOG_INF("Reading buffer count");
     ret = esp_read_reg32(func1, ESP_SLAVE_TOKEN_RDATA, &token_reg);
     if(!ret) {
 
@@ -148,8 +129,12 @@ static int esp_get_rx_buffer_count(struct sdio_func *func1, uint16_t *buf_count)
  */
 static int esp_get_packet_length(struct sdio_func *func1, uint32_t *pkt_len) {
 
-    LOG_INF("Reading packet length");
-    return esp_read_reg32(func1, ESP_SLAVE_PACKET_LEN_REG, pkt_len);
+    uint32_t len;
+    int ret = esp_read_reg32(func1, ESP_SLAVE_PACKET_LEN_REG, &len);
+    if(!ret) {
+        *pkt_len = len & RX_BYTE_MASK;
+    }
+    return ret;
 }
 
 /**
@@ -199,7 +184,6 @@ int esp_hosted_sdio_init(struct sdio_func *func1) {
     int ret;
     /* === ESP-Hosted Protocol Initialization === */
     /*Soft reset SDIO interface */
-    LOG_INF("Resetting ESP SDIO queues...");
     ret = esp_write_host_slave_intr_reg(func1, ESP_RESET_SDIO_QUEUE);
     if(ret) {
 
@@ -217,17 +201,14 @@ int esp_hosted_sdio_init(struct sdio_func *func1) {
         LOG_ERR("Failed to read packet length: %d", ret);
         return ret;
     }
-    LOG_INF("Initial packet length: %u", pkt_len);
     uint16_t buf_count;
     ret = esp_get_rx_buffer_count(func1, &buf_count);
     if (ret) {
         LOG_ERR("Failed to read buffer count: %d", ret);
         return ret;
     }
-    LOG_INF("Initial buffer count: %u", buf_count);
 
     /* Open data path */
-    LOG_INF("Opening data path...");
     ret = esp_write_host_slave_intr_reg(func1, ESP_OPEN_DATA_PATH);
     if(ret) {
 
@@ -258,7 +239,7 @@ int esp_hosted_hal_init(const struct device *dev) {
     gpio_pin_set_dt(&config->reset_gpio, 1);  /* Assert reset */
     k_msleep(200);
     gpio_pin_set_dt(&config->reset_gpio, 0);  /* Deassert reset */
-    k_msleep(5000);  /* Wait for ESP32 boot */
+    k_msleep(500);  /* Wait for ESP32 boot */
 
     /* Initialize SD/SDIO (includes CMD5, CMD3, CMD7) */
     ret = sd_init(config->sdhc_dev, &data->card);
@@ -322,7 +303,6 @@ static int esp_sdio_write_fifo(const struct device *dev,
     uint32_t buffers_needed;
     int ret;
 
-    LOG_INF("Writing length %u data", len);
     if(len > ESP_RX_BUFFER_SIZE) {
 
         LOG_ERR("Packet too large: %u (max %u)", len, ESP_RX_BUFFER_SIZE);
@@ -336,12 +316,14 @@ static int esp_sdio_write_fifo(const struct device *dev,
         return ret;
     }
 
-    LOG_INF("Available buffer length: %d", token_reg);
-    if(data->cumulative_num_buffers_writtern > token_reg) {
-
+    LOG_DBG("Available buffer length: %d", token_reg);
+    if(token_reg < data->cumulative_num_buffers_writtern) {
+        /* Counter wrapped on slave side */
+        buf_available = token_reg;
         data->cumulative_num_buffers_writtern = 0;
+    } else {
+        buf_available = token_reg - data->cumulative_num_buffers_writtern;
     }
-    buf_available = token_reg - data->cumulative_num_buffers_writtern;
 
     /*Check if sufficient buffers available */
     buffers_needed = (len + ESP_RX_BUFFER_SIZE - 1) / ESP_RX_BUFFER_SIZE;
@@ -352,41 +334,19 @@ static int esp_sdio_write_fifo(const struct device *dev,
         return -EBUSY;
     }
     uint32_t fifo_addr = ESP_SDIO_REG_FIFO - len;
-    // uint32_t blocks = len / ESP_BLOCK_SIZE;
-    // uint32_t remainder = len % ESP_BLOCK_SIZE;
     ret = sdio_write_addr(func1, fifo_addr, (uint8_t*)buf, len);
     if(ret) {
 
         LOG_ERR("SDIO write failed: %d", ret);
         return ret;
     }
-    // if(blocks > 0) {
-    //
-    //     /* Write to FIFO. Address = 0x1F800 - requested_length */
-    //     // uint32_t blk_len = blocks * ESP_BLOCK_SIZE;
-    //     // fifo_addr = ESP_SDIO_REG_FIFO - blk_len;
-    //     ret = sdio_write_blocks_fifo(func1, fifo_addr, (uint8_t *)buf, blocks);
-    //     if(ret) {
-    //
-    //         LOG_ERR("Block write failed: %d", ret);
-    //         return ret;
-    //     }
-    // }
-    // if(remainder > 0) {
-    //
-    //     /* For remainder, CMD53 byte mode with proper address */
-    //     fifo_addr = ESP_SDIO_REG_FIFO - remainder;
-    //     ret = sdio_write_addr(func1, fifo_addr, 
-    //                          (uint8_t *)&buf[blocks * ESP_BLOCK_SIZE], 
-    //                          remainder);
-    //     if(ret) {
-    //
-    //         LOG_ERR("Remainder write failed: %d", ret);
-    //         return ret;
-    //     }
-    // }
     data->cumulative_num_buffers_writtern += buffers_needed;
     LOG_DBG("Wrote %u bytes to slave", len);
+    // printk(">>> TX %d bytes: ", len);
+    // for (int i = 0; i < MIN(len, 40); i++) {
+    //     printk("%02x ", buf[i]);
+    // }
+    // printk("\n");
     return 0;
 }
 
@@ -402,18 +362,18 @@ static int esp_sdio_read_fifo(const struct device *dev,
     uint32_t available_len;
     int ret;
 
-    //uint32_t status_reg;
-    // ret = esp_get_interrupt_status(func1, &status_reg);
-    //
-    // if(ret) {
-    //
-    //     LOG_ERR("Failed read Status register: %d", ret);
-    //     return ret;
-    // }
-    // if(!(status_reg & SDIO_INT_NEW_PACKET)) {
-    //
-    //     return -EAGAIN;
-    // }
+    uint32_t status_reg;
+    ret = esp_get_interrupt_status(func1, &status_reg);
+
+    if(ret) {
+
+        LOG_ERR("Failed read Status register: %d", ret);
+        return ret;
+    }
+    if(!(status_reg & SDIO_INT_NEW_PACKET)) {
+
+        return -EAGAIN;
+    }
     /* Read PKT_LEN register */
     ret = esp_get_packet_length(func1, &pkt_len_accumulated);
     if(ret) {
@@ -421,7 +381,7 @@ static int esp_sdio_read_fifo(const struct device *dev,
         return ret;
     }
 
-    LOG_INF("Total Available and read packet sofar: %u : %u", pkt_len_accumulated, data->cumulative_read_len);
+    LOG_DBG("packet len: %d", pkt_len_accumulated);
 
     /* Calculate available data length */
     available_len = pkt_len_accumulated - data->cumulative_read_len;
@@ -431,13 +391,10 @@ static int esp_sdio_read_fifo(const struct device *dev,
     }
     if(available_len < len) {
 
-        LOG_WRN("Requested %u bytes, only %u available", len, available_len);
+        //LOG_WRN("Requested %u bytes, only %u available", len, available_len);
         len = available_len;
     }
     uint32_t fifo_addr = ESP_SDIO_REG_FIFO - len;
-    // uint32_t blocks = len / ESP_BLOCK_SIZE;
-    // uint32_t remainder = len % ESP_BLOCK_SIZE;
-
     ret = sdio_read_addr(func1, fifo_addr, buf, len);
     if(ret) {
 
@@ -445,50 +402,30 @@ static int esp_sdio_read_fifo(const struct device *dev,
         return ret;
     }
 
-    // for(int i = 0; i < 200; i ++) {
+    // for(int i = 0; i < len; i ++) {
     //
-    //     LOG_INF("%d", buf[i]);
+    //     printk("%d ", buf[i]);
     // }
-
-    // if(blocks > 0) {
-    //
-    //     /* Read from FIFO. Address = 0x1F800 - requested_length */
-    //     // uint32_t blk_len = blocks * ESP_BLOCK_SIZE;
-    //     // fifo_addr = ESP_SDIO_REG_FIFO - blk_len;
-    //     ret = sdio_read_blocks_fifo(func1, fifo_addr, buf, blocks);
-    //     if(ret) {
-    //
-    //         LOG_ERR("Block read failed: %d", ret);
-    //         return ret;
-    //     }
-    // }
-    //
-    // if(remainder > 0) {
-    //
-    //     fifo_addr = ESP_SDIO_REG_FIFO - remainder;
-    //     ret = sdio_read_addr(func1, fifo_addr, 
-    //                         &buf[blocks * ESP_BLOCK_SIZE], 
-    //                         remainder);
-    //     if(ret) {
-    //
-    //         LOG_ERR("Remainder read failed: %d", ret);
-    //         return ret;
-    //     }
-    // }
-    // if(esp_write_slave_intr_clear_reg(func1, status_reg)) {
-    //
-    //     LOG_ERR("Failed clear Status register: %d", ret);
-    //     return -EIO;
-    // }
+    // printk("\n");
     data->cumulative_read_len += len;
+    if(data->cumulative_read_len > pkt_len_accumulated) {
 
-    /* Clear interrupt if packet fully consumed */
-    if (data->cumulative_read_len >= pkt_len_accumulated) {
-        //esp_clear_interrupts(func1, int_st);
-        data->cumulative_read_len = 0;  /* Reset for next packet */
+        data->cumulative_read_len = 0; 
     }
-    //LOG_INF("Read %u bytes from slave", len);
-    return len;  /* Return actual bytes read */
+    //read packet length again to check if there's already a new data
+    uint32_t new_pkt_len;
+    esp_get_packet_length(func1, &new_pkt_len);
+    if(new_pkt_len == pkt_len_accumulated) {
+
+        /* Clear interrupt packet fully consumed */
+        if(esp_write_slave_intr_clear_reg(func1, status_reg)) {
+
+            LOG_ERR("Failed clear Status register: %d", ret);
+            return -EIO;
+        }
+        LOG_DBG("Interupt Status register cleared");
+    }
+    return len;
 }
 
 /**

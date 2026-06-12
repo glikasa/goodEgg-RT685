@@ -4,32 +4,37 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "zephyr/device.h"
-#include "zephyr/sys/printk.h"
 #include <pb_encode.h>
 #include <pb_decode.h>
 #include <esp_hosted_proto.pb.h>
-
+#include "zephyr/device.h"
+#include "zephyr/sys/printk.h"
 #include <esp_hosted_wifi.h>
 #include <esp_hosted_hal_sdio.h>
 #include <esp_hosted_util.h>
 
+#include <stdint.h>
 #include <zephyr/logging/log.h>
 
 #define DT_DRV_COMPAT espressif_esp_hosted_sdio
 
 
+LOG_MODULE_REGISTER(esp_hosted, CONFIG_WIFI_LOG_LEVEL);
+
 #define SDHC_NODE DT_BUS(DT_DRV_INST(0))
 #define WIFI_NODE DT_DRV_INST(0)
 #define WIFI_FUNC_NUM DT_REG_ADDR(WIFI_NODE)
-
-
-LOG_MODULE_REGISTER(esp_hosted, CONFIG_WIFI_LOG_LEVEL);
 
 static struct k_thread esp_hosted_event_thread;
 K_THREAD_STACK_DEFINE(esp_hosted_event_stack, CONFIG_WIFI_ESP_HOSTED_EVENT_TASK_STACK_SIZE);
 
 K_MSGQ_DEFINE(esp_hosted_msgq, sizeof(CtrlMsg), 8, 4);
+
+// static esp_hosted_config_t esp_hosted_config = {
+// 	.reset_gpio = GPIO_DT_SPEC_INST_GET(0, reset_gpios),
+// 	.dataready_gpio = GPIO_DT_SPEC_INST_GET(0, dataready_gpios),
+// 	.handshake_gpio = GPIO_DT_SPEC_INST_GET(0, handshake_gpios),
+// 	.spi_bus = SPI_DT_SPEC_INST_GET(0, ESP_HOSTED_SPI_CONFIG)};
 
 static esp_hosted_config_t esp_hosted_config = {
 
@@ -37,7 +42,6 @@ static esp_hosted_config_t esp_hosted_config = {
 	//.sdio_int_gpio = GPIO_DT_SPEC_INST_GET_OR(0, sdio_int_gpios, {0}),
 	.sdhc_dev = DEVICE_DT_GET(SDHC_NODE)   //DEVICE_DT_INST_GET(0)
 };
-
 static esp_hosted_data_t esp_hosted_data = {0};
 
 static int esp_hosted_recv(struct net_if *, void *, size_t);
@@ -62,8 +66,7 @@ static int esp_hosted_request(const struct device *dev, CtrlMsgId msg_id, CtrlMs
 	/* Get packed protobuf size */
 	pb_get_encoded_size(&payload_size, CtrlMsg_fields, ctrl_msg);
 
-	if((payload_size + TLV_HEADER_SIZE) > ESP_FRAME_MAX_PAYLOAD) {
-
+	if ((payload_size + TLV_HEADER_SIZE) > ESP_FRAME_MAX_PAYLOAD) {
 		LOG_ERR("payload size > max payload %d", msg_id);
 		return -1;
 	}
@@ -117,6 +120,7 @@ static int esp_hosted_response(const struct device *dev, CtrlMsgId msg_id, CtrlM
 		LOG_ERR("response %d failed %d", msg_id, esp_hosted_ctrl_response(ctrl_msg));
 		return -1;
 	}
+
 	return 0;
 }
 
@@ -157,7 +161,7 @@ static void esp_hosted_event_task(const struct device *dev, void *p2, void *p3)
 
 			if (((ESP_FRAME_SIZE * 2) - frame.len) < ESP_FRAME_SIZE) {
 				/* This shouldn't happen, but if it did stop the thread. */
-				LOG_ERR("SDIO buffer overflow offset: %d", frame.len);
+				LOG_ERR("spi buffer overflow offset: %d", frame.len);
 				return;
 			}
 
@@ -198,6 +202,11 @@ static void esp_hosted_event_task(const struct device *dev, void *p2, void *p3)
 		switch (frame.if_type) {
 		case ESP_HOSTED_SAP_IF:
 		case ESP_HOSTED_STA_IF: {
+			//  printk(">>> Data: ");
+			// for (int i = 0; i < MIN(frame.len, 20); i++) {
+			// 	printk("%02x ", frame.payload[i]);
+			// }
+			// printk("\n");
 			esp_hosted_recv(data->iface[frame.if_type], frame.payload, frame.len);
 			continue;
 		}
@@ -216,7 +225,7 @@ static void esp_hosted_event_task(const struct device *dev, void *p2, void *p3)
 			continue;
 		}
 
-#if CONFIG_WIFI_ESP_HOSTED_DEBUG
+#if defined(CONFIG_WIFI_ESP_HOSTED_DEBUG)
 		esp_hosted_frame_dump(&frame);
 #endif
 
@@ -232,12 +241,19 @@ static void esp_hosted_event_task(const struct device *dev, void *p2, void *p3)
 		case CtrlMsgId_Event_Heartbeat:
 			data->last_hb_ms = k_uptime_get();
 			continue;
+		case CtrlMsgId_Event_StationConnectedToAP: {
+			data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_COMPLETED;
+			net_if_dormant_off(data->iface[ESP_HOSTED_STA_IF]);
+			wifi_mgmt_raise_connect_result_event(data->iface[ESP_HOSTED_STA_IF], 0);
+			continue;
+		}
 		case CtrlMsgId_Event_StationDisconnectFromAP:
 			data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_DISCONNECTED;
 			net_if_dormant_on(data->iface[ESP_HOSTED_STA_IF]);
 			wifi_mgmt_raise_disconnect_result_event(data->iface[ESP_HOSTED_STA_IF], 0);
 			continue;
 		case CtrlMsgId_Event_StationDisconnectFromESPSoftAP: {
+			LOG_INF("Event: Station disconnected from ESPSoftAP");
 			struct wifi_ap_sta_info sta_info = {0};
 
 			sta_info.link_mode = WIFI_LINK_MODE_UNKNOWN;
@@ -248,16 +264,6 @@ static void esp_hosted_event_task(const struct device *dev, void *p2, void *p3)
 				sta_info.mac);
 			wifi_mgmt_raise_ap_sta_disconnected_event(data->iface[ESP_HOSTED_SAP_IF],
 								  &sta_info);
-			continue;
-		}
-		case CtrlMsgId_Resp_ConnectAP: {
-			int ret = esp_hosted_ctrl_response(&ctrl_msg);
-
-			if (!ret) {
-				data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_COMPLETED;
-				net_if_dormant_off(data->iface[ESP_HOSTED_STA_IF]);
-			}
-			wifi_mgmt_raise_connect_result_event(data->iface[ESP_HOSTED_STA_IF], ret);
 			continue;
 		}
 		default: /* Unhandled events/responses will be queued. */
@@ -301,6 +307,7 @@ static void esp_hosted_init(struct net_if *iface)
 
 static int esp_hosted_connect(const struct device *dev, struct wifi_connect_req_params *params)
 {
+	esp_hosted_data_t *data = dev->data;
 	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
 
 	ctrl_msg.req_connect_ap.listen_interval = 0;
@@ -310,9 +317,17 @@ static int esp_hosted_connect(const struct device *dev, struct wifi_connect_req_
 	strncpy(ctrl_msg.req_connect_ap.ssid, params->ssid, ESP_HOSTED_MAX_SSID_LEN);
 	esp_hosted_mac_to_str(params->bssid, ctrl_msg.req_connect_ap.bssid.bytes);
 
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_ConnectAP, &ctrl_msg, 0)) {
+	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_ConnectAP, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
 		return -EAGAIN;
 	}
+
+	/* Legacy connect response is synchronous */
+	if (data->fw_version.major1 < 1) {
+		data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_COMPLETED;
+		net_if_dormant_off(data->iface[ESP_HOSTED_STA_IF]);
+		wifi_mgmt_raise_connect_result_event(data->iface[ESP_HOSTED_STA_IF], 0);
+	}
+
 	return 0;
 }
 
@@ -398,7 +413,7 @@ static int esp_hosted_send(const struct device *dev, struct net_pkt *pkt)
 #endif
 
 	if (pkt_len > ESP_FRAME_MAX_PAYLOAD) {
-		LOG_ERR("packet length > SDIO buf length");
+		LOG_ERR("packet length > SPI buf length");
 		return -ENOMEM;
 	}
 
@@ -416,7 +431,7 @@ static int esp_hosted_send(const struct device *dev, struct net_pkt *pkt)
 	/* Update frame checksum and send the frame. */
 	frame.checksum = esp_hosted_frame_checksum(&frame);
 	if (esp_hosted_hal_sdio_transfer(dev, &frame, NULL, ESP_FRAME_SIZE_ROUND(frame))) {
-		LOG_ERR("sdio_transfer failed");
+		LOG_ERR("spi_transfer failed");
 		return -EIO;
 	}
 
@@ -442,7 +457,7 @@ static int esp_hosted_recv(struct net_if *iface, void *buf, size_t len)
 		return 0;
 	}
 
-	pkt = net_pkt_rx_alloc_with_buffer(iface, len, AF_UNSPEC, 0, K_MSEC(1000));
+	pkt = net_pkt_rx_alloc_with_buffer(iface, len, NET_AF_UNSPEC, 0, K_MSEC(1000));
 	if (pkt == NULL) {
 		LOG_ERR("Failed to allocate net buffer");
 		return -ENOMEM;
@@ -581,12 +596,11 @@ static int esp_hosted_scan(const struct device *dev, struct wifi_scan_params *pa
 	return 0;
 }
 
-static int esp_hosted_dev_init(const struct device *dev){
-
+static int esp_hosted_dev_init(const struct device *dev)
+{
 	esp_hosted_data_t *data = dev->data;
 
-	printk("Initializing device HAL");
-	/* Pins config and SDIO init. */
+	/* Pins config and SPI init. */
 	if(esp_hosted_hal_init(dev) != 0) {
 
 		LOG_ERR("Failed to initialize HAL");
@@ -594,8 +608,7 @@ static int esp_hosted_dev_init(const struct device *dev){
 	}
 
 	/* Initialize semaphores. */
-	if(k_sem_init(&data->bus_sem, 1, 1)) {
-
+	if (k_sem_init(&data->bus_sem, 1, 1)) {
 		LOG_ERR("k_sem_init() failed");
 		return -EINVAL;
 	}
@@ -618,6 +631,23 @@ static int esp_hosted_dev_init(const struct device *dev){
 		return -EIO;
 	}
 
+	/* Read firmware version */
+	ctrl_msg = (CtrlMsg)CtrlMsg_init_zero;
+	CtrlMsg_Resp_GetFwVersion *fw = &ctrl_msg.resp_get_fw_version;
+
+	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_GetFwVersion, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
+		LOG_INF("legacy firmware detected\n");
+	} else {
+		data->fw_version.major1 = fw->major1;
+		data->fw_version.major2 = fw->major2;
+		data->fw_version.minor = fw->minor;
+		data->fw_version.rev_patch1 = fw->rev_patch1;
+		data->fw_version.rev_patch2 = fw->rev_patch2;
+	}
+
+	LOG_INF("firmware version: v%u.%u.%u.%u.%u", fw->major1, fw->major2, fw->minor,
+		fw->rev_patch1, fw->rev_patch2);
+
 	/* Set MAC addresses. */
 	for (size_t i = 0; i < 2; i++) {
 		ctrl_msg.req_get_mac_address.mode = i + 1;
@@ -626,6 +656,7 @@ static int esp_hosted_dev_init(const struct device *dev){
 			return -EIO;
 		}
 		esp_hosted_str_to_mac(ctrl_msg.resp_get_mac_address.mac.bytes, data->mac_addr[i]);
+
 	}
 	return 0;
 }

@@ -1,0 +1,83 @@
+
+menuconfig NETWORK_MANAGER
+    bool "Network Manager Subsystem"
+    select NET_CONNECTION_MANAGER
+    help
+      Enable the centralized network management subsystem.
+
+if NETWORK_MANAGER
+
+config NETWORK_MANAGER_LOG_LEVEL
+    int "Log level for Network Manager"
+    default 3
+    range 0 4
+    help
+      Log level for the network manager subsystem.
+      0=OFF, 1=ERR, 2=WRN, 3=INF, 4=DBG
+
+config NETWORK_MANAGER_STACK_SIZE
+    int "State machine thread stack size"
+    default 2048
+    help
+      Stack size for the network manager state machine thread.
+
+config NETWORK_MANAGER_THREAD_PRIORITY
+    int "State machine thread priority"
+    default 7
+    help
+      Priority for the network manager state machine thread.
+
+config NETWORK_MANAGER_DEFAULT_POLICY
+    int "Default network policy"
+    default 0
+    range 0 3
+    help
+      Default network selection policy:
+      0 = WiFi Preferred
+      1 = LTE Preferred
+      2 = WiFi Only
+      3 = LTE Only
+
+config NETWORK_MANAGER_CONN_TIMEOUT_SEC
+    int "Connection timeout in seconds"
+    default 60
+    help
+      Timeout for network connection attempts.
+
+config NETWORK_MANAGER_RECOVERY_CHECK_SEC
+    int "Recovery check interval in seconds"
+    default 60
+    help
+      Interval for checking if primary transport has become available.
+
+config NETWORK_MANAGER_RECOVERY_HYSTERESIS_SEC
+    int "Recovery hysteresis in seconds"
+    default 30
+    help
+      Time the primary transport must be available before switching.
+
+config NETWORK_MANAGER_SIGNAL_UPDATE_SEC
+    int "Signal update interval in seconds"
+    default 30
+    help
+      Interval for updating signal strength information.
+
+config NETWORK_MANAGER_AUTO_STOP
+    bool "Auto-stop when no clients"
+    default n
+    help
+      Automatically stop network when all clients release.
+
+config NETWORK_MANAGER_WIFI_ENABLED
+    bool "Enable WiFi support"
+    default y
+    help
+      Enable WiFi transport support.
+
+config NETWORK_MANAGER_LTE_ENABLED
+    bool "Enable LTE support"
+    default y
+    help
+      Enable LTE transport support.
+
+endif # NETWORK_MANAGER

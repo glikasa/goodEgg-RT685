@@ -7,18 +7,17 @@
 #ifndef ZEPHYR_DRIVERS_WIFI_ESP_HOSTED_WIFI_H_
 #define ZEPHYR_DRIVERS_WIFI_ESP_HOSTED_WIFI_H_
 
-#include <stdint.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 
+#include <zephyr/sd/sd.h>
+#include <zephyr/sd/sdio.h>
 #include <zephyr/net/wifi.h>
 #include <zephyr/net/wifi_mgmt.h>
 #include <zephyr/net/wifi_nm.h>
 #include <zephyr/net/conn_mgr/connectivity_wifi_mgmt.h>
-#include <zephyr/sd/sd.h>
-#include <zephyr/sd/sdio.h>
 
-#define DT_DRV_COMPAT espressif_esp_hosted_sdio
+//#define DT_DRV_COMPAT espressif_esp_hosted
 
 #define ESP_HOSTED_MAC_ADDR_LEN (6)
 #define ESP_HOSTED_MAC_STR_LEN  (17)
@@ -69,7 +68,13 @@ typedef struct {
 	struct net_stats_wifi stats;
 #endif
 	enum wifi_iface_state state[2];
-
+	struct {
+		uint32_t major1;
+		uint32_t major2;
+		uint32_t minor;
+		uint32_t rev_patch1;
+		uint32_t rev_patch2;
+	} fw_version;
 	struct sd_card card;
 	struct sdio_func sdio_func1;
 	uint32_t cumulative_read_len;  /* Track cumulative read length */
@@ -82,7 +87,7 @@ typedef struct {
 #define TLV_HEADER_EP_RESP   "ctrlResp"
 #define TLV_HEADER_EP_EVENT  "ctrlEvnt"
 
-#define ESP_FRAME_SIZE           (1536)//(1600)
+#define ESP_FRAME_SIZE           (1600)
 #define ESP_FRAME_HEADER_SIZE    (12)
 #define ESP_FRAME_MAX_PAYLOAD    (ESP_FRAME_SIZE - ESP_FRAME_HEADER_SIZE)
 #define ESP_FRAME_FLAGS_FRAGMENT (1 << 0)

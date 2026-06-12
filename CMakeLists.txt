@@ -6,6 +6,7 @@ set(ZEPHYR_EXTRA_MODULES
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/adpd188
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/esp_hosted
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/cd4066b
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/quectel-bg9xx
 )
 # set(ZEPHYR_EXTRA_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/modules/tas2563")
 # list(APPEND ZEPHYR_EXTRA_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/modules/tas2563")
@@ -15,5 +16,7 @@ set(ZEPHYR_EXTRA_MODULES
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(goodEgg-RT685)
 
-target_sources(app PRIVATE app/src/mqtt_over_lte_test.c app/src/mqtt_manager.c)
+target_include_directories(app PRIVATE include)
+
+target_sources(app PRIVATE src/services/network_manager.c src/services/lte_service.c src/services/wifi_credentials.c src/services/wifi_service.c src/app/test_network_manager.c)
 
