@@ -1,4 +1,5 @@
 
+#include "zephyr/device.h"
 #include "zephyr/net/net_ip.h"
 #include <stdint.h>
 #include <zephyr/kernel.h>
@@ -181,7 +182,8 @@ int wifi_service_init(void){
     LOG_INF("Initializing WiFi service");
     memset(&wifi_state, 0, sizeof(wifi_state));
     //Get WiFi interface 
-    wifi_state.iface = net_if_get_default();
+    const struct device *esp_hosted_dev = DEVICE_DT_GET(DT_NODELABEL(esp32));
+    wifi_state.iface = net_if_lookup_by_dev(esp_hosted_dev);//net_if_get_default();
     
     /* In a real implementation, find the ESP-hosted interface specifically */
     /* wifi_state.iface = net_if_get_by_index(wifi_if_index); */

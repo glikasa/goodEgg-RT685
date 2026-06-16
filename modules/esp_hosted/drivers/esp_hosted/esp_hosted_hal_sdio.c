@@ -182,7 +182,7 @@ static int esp_sdio_data_ready(struct sdio_func *func1) {
 int esp_hosted_sdio_init(struct sdio_func *func1) {
 
     int ret;
-    /* === ESP-Hosted Protocol Initialization === */
+
     /*Soft reset SDIO interface */
     ret = esp_write_host_slave_intr_reg(func1, ESP_RESET_SDIO_QUEUE);
     if(ret) {
