@@ -17,86 +17,114 @@ LOG_MODULE_REGISTER(nm_test, LOG_LEVEL_INF);
 /*===========================================================================*/
 /* Declare channels */
 ZBUS_CHAN_DECLARE(network_event_chan);
-ZBUS_CHAN_DECLARE(network_state_chan);
+//ZBUS_CHAN_DECLARE(network_state_chan);
 
-static void network_state_listener(const struct zbus_channel *chan);
+//static void network_state_listener(const struct zbus_channel *chan);
 static void network_event_listener(const struct zbus_channel *chan);
 /* Declare observers with channel references */
-ZBUS_LISTENER_DEFINE(test_state_listener, network_state_listener);
+//ZBUS_LISTENER_DEFINE(test_state_listener, network_state_listener);
 ZBUS_LISTENER_DEFINE(test_event_listener, network_event_listener);
 
 /* Link observers to channels at compile time */
-ZBUS_CHAN_ADD_OBS(network_state_chan, test_state_listener, 0);
+//ZBUS_CHAN_ADD_OBS(network_state_chan, test_state_listener, 0);
 ZBUS_CHAN_ADD_OBS(network_event_chan, test_event_listener, 0);
 
 /* State change observer */
-static void network_state_listener(const struct zbus_channel *chan){
-
-    network_state_msg_t msg;
-    
-    if (zbus_chan_read(chan, &msg, K_NO_WAIT) == 0) {
-        LOG_INF("╔════════════════════════════════════════════════════════╗");
-        LOG_INF("║ STATE CHANGE:                                          ║");
-        LOG_INF("║   From: %-42s ║", 
-                network_manager_state_str(msg.previous_state));
-        LOG_INF("║   To:   %-42s ║", 
-                network_manager_state_str(msg.current_state));
-        LOG_INF("║   Transport: %-37s ║",
-                msg.transport == NETWORK_TYPE_WIFI ? "WiFi" :
-                msg.transport == NETWORK_TYPE_LTE ? "LTE" : "None");
-        LOG_INF("║   Time: %u ms                                      ║", 
-                msg.timestamp);
-        LOG_INF("╚════════════════════════════════════════════════════════╝");
-    }
-}
-
-
-/* Event observer */
+// static void network_state_listener(const struct zbus_channel *chan){
+//
+//     network_state_msg_t msg;
+//
+//     if (zbus_chan_read(chan, &msg, K_NO_WAIT) == 0) {
+//         LOG_INF("╔════════════════════════════════════════════════════════╗");
+//         LOG_INF("║ STATE CHANGE:                                          ║");
+//         LOG_INF("║   From: %-42s ║", 
+//                 network_manager_state_str(msg.previous_state));
+//         LOG_INF("║   To:   %-42s ║", 
+//                 network_manager_state_str(msg.current_state));
+//         LOG_INF("║   Transport: %-37s ║",
+//                 msg.transport == NETWORK_TYPE_WIFI ? "WiFi" :
+//                 msg.transport == NETWORK_TYPE_LTE ? "LTE" : "None");
+//         LOG_INF("║   Time: %u ms                                      ║", 
+//                 msg.timestamp);
+//         LOG_INF("╚════════════════════════════════════════════════════════╝");
+//     }
+// }
+//
 static void network_event_listener(const struct zbus_channel *chan){
 
     network_event_msg_t msg;
-    
     if (zbus_chan_read(chan, &msg, K_NO_WAIT) == 0) {
-        const char *icon = "";
+        const char *icon = 
+            msg.event == NETWORK_EVENT_ONLINE ? "✓" :
+            msg.event == NETWORK_EVENT_OFFLINE ? "✗" :
+            msg.event == NETWORK_EVENT_TRANSPORT_CHANGED ? "🔄" :
+            msg.event == NETWORK_EVENT_FAILOVER_STARTED ? "⚠" :
+            msg.event == NETWORK_EVENT_RECOVERY_STARTED ? "🔧" : "•";
         
-        switch (msg.event) {
-        case NETWORK_EVENT_ONLINE:
-            icon = "✓";
-            break;
-        case NETWORK_EVENT_OFFLINE:
-            icon = "✗";
-            break;
-        case NETWORK_EVENT_WIFI_ACTIVE:
-            icon = "📶";
-            break;
-        case NETWORK_EVENT_LTE_ACTIVE:
-            icon = "📡";
-            break;
-        case NETWORK_EVENT_TRANSPORT_CHANGED:
-            icon = "🔄";
-            break;
-        case NETWORK_EVENT_FAILOVER_STARTED:
-            icon = "⚠";
-            break;
-        case NETWORK_EVENT_RECOVERY_STARTED:
-            icon = "🔧";
-            break;
-        default:
-            icon = "•";
-            break;
-        }
+        const char *transport_str = 
+            msg.transport == NETWORK_TYPE_WIFI ? "WiFi" :
+            msg.transport == NETWORK_TYPE_LTE ? "LTE" : "None";
         
         LOG_INF("┌────────────────────────────────────────────────────────┐");
         LOG_INF("│ %s EVENT: %-42s │", icon,
                 network_manager_event_str(msg.event));
-        LOG_INF("│   State: %-42s │",
-                network_manager_state_str(msg.state));
-        LOG_INF("│   Transport: %-37s │",
-                msg.transport == NETWORK_TYPE_WIFI ? "WiFi" :
-                msg.transport == NETWORK_TYPE_LTE ? "LTE" : "None");
+        LOG_INF("│   Transport: %-37s │", transport_str);
+        
+        if ((msg.event == NETWORK_EVENT_ONLINE || 
+             msg.event == NETWORK_EVENT_TRANSPORT_CHANGED) && 
+             msg.ip_address[0] != '\0') {
+            LOG_INF("│   IP: %-44s │", msg.ip_address);
+        }
+        
         LOG_INF("└────────────────────────────────────────────────────────┘");
     }
 }
+// //Event observer 
+// static void network_event_listener(const struct zbus_channel *chan){
+//
+//     network_event_msg_t msg;
+//
+//     if (zbus_chan_read(chan, &msg, K_NO_WAIT) == 0) {
+//         const char *icon = "";
+//
+//         switch (msg.event) {
+//         case NETWORK_EVENT_ONLINE:
+//             icon = "✓";
+//             break;
+//         case NETWORK_EVENT_OFFLINE:
+//             icon = "✗";
+//             break;
+//         // case NETWORK_EVENT_WIFI_ACTIVE:
+//         //     icon = "📶";
+//         //     break;
+//         // case NETWORK_EVENT_LTE_ACTIVE:
+//         //     icon = "📡";
+//         //     break;
+//         case NETWORK_EVENT_TRANSPORT_CHANGED:
+//             icon = "🔄";
+//             break;
+//         case NETWORK_EVENT_FAILOVER_STARTED:
+//             icon = "⚠";
+//             break;
+//         case NETWORK_EVENT_RECOVERY_STARTED:
+//             icon = "🔧";
+//             break;
+//         default:
+//             icon = "•";
+//             break;
+//         }
+//
+//         LOG_INF("┌────────────────────────────────────────────────────────┐");
+//         LOG_INF("│ %s EVENT: %-42s │", icon,
+//                 network_manager_event_str(msg.event));
+//         // LOG_INF("│   State: %-42s │",
+//         //         network_manager_state_str(msg.state));
+//         LOG_INF("│   Transport: %-37s │",
+//                 msg.transport == NETWORK_TYPE_WIFI ? "WiFi" :
+//                 msg.transport == NETWORK_TYPE_LTE ? "LTE" : "None");
+//         LOG_INF("└────────────────────────────────────────────────────────┘");
+//     }
+// }
 
 ZBUS_LISTENER_DEFINE(event_listener, network_event_listener);
 
@@ -177,7 +205,7 @@ static int cmd_nm_stop(const struct shell *sh, size_t argc, char **argv)
     ARG_UNUSED(argv);
     shell_print(sh, "Stopping Network Manager...");
     int ret = network_manager_stop();
-    if (ret < 0) {
+    if(ret < 0) {
         shell_error(sh, "Failed to stop: %d", ret);
         return ret;
     }
@@ -213,7 +241,6 @@ static int cmd_nm_status(const struct shell *sh, size_t argc, char **argv)
                 status.lte.initialized ? "Init " : "",
                 status.lte.enabled ? "Enabled " : "",
                 status.lte.connected ? "Connected" : "");
-    
     return 0;
 }
 
@@ -376,7 +403,7 @@ static void test_sequence_work_handler(struct k_work *work)
         network_manager_set_policy(NETWORK_POLICY_WIFI_PREFERRED);
         network_manager_start();
         LOG_INF("→ Expecting: WiFi connection attempt");
-        k_work_schedule(&test_sequence_work, K_SECONDS(30));
+        k_work_schedule(&test_sequence_work, K_SECONDS(60));
         break;
         
     case 1:

@@ -17,7 +17,7 @@ config NETWORK_MANAGER_LOG_LEVEL
 
 config NETWORK_MANAGER_STACK_SIZE
     int "State machine thread stack size"
-    default 2048
+    default 8192 
     help
       Stack size for the network manager state machine thread.
 

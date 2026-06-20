@@ -52,7 +52,7 @@ K_TIMER_DEFINE(recovery_timer, recovery_timer_handler, NULL);
 K_TIMER_DEFINE(connection_timer, connection_timeout_handler, NULL);
 
 /* Callback management */
-#define MAX_CALLBACKS 8
+#define MAX_CALLBACKS       8
 
 
 static network_event_callback_t callbacks[MAX_CALLBACKS];
@@ -110,11 +110,11 @@ static const char *event_strings[] = {
     [NETWORK_EVENT_NONE] = "NONE",
     [NETWORK_EVENT_ONLINE] = "ONLINE",
     [NETWORK_EVENT_OFFLINE] = "OFFLINE",
-    [NETWORK_EVENT_WIFI_ACTIVE] = "WIFI_ACTIVE",
-    [NETWORK_EVENT_LTE_ACTIVE] = "LTE_ACTIVE",
+    // [NETWORK_EVENT_WIFI_ACTIVE] = "WIFI_ACTIVE",
+    // [NETWORK_EVENT_LTE_ACTIVE] = "LTE_ACTIVE",
     [NETWORK_EVENT_TRANSPORT_CHANGED] = "TRANSPORT_CHANGED",
-    [NETWORK_EVENT_IP_ACQUIRED] = "IP_ACQUIRED",
-    [NETWORK_EVENT_IP_LOST] = "IP_LOST",
+    // [NETWORK_EVENT_IP_ACQUIRED] = "IP_ACQUIRED",
+    // [NETWORK_EVENT_IP_LOST] = "IP_LOST",
     [NETWORK_EVENT_FAILOVER_STARTED] = "FAILOVER_STARTED",
     [NETWORK_EVENT_RECOVERY_STARTED] = "RECOVERY_STARTED",
     [NETWORK_EVENT_ERROR] = "ERROR",
@@ -150,7 +150,9 @@ const char *network_manager_event_str(network_event_t event){
 }
 
 const char *network_manager_policy_str(network_policy_t policy){
-    if (policy < NETWORK_POLICY_COUNT) {
+
+    if(policy < NETWORK_POLICY_COUNT) {
+
         return policy_strings[policy];
     }
     return "UNKNOWN";
@@ -164,7 +166,7 @@ static inline uint32_t get_uptime_seconds(void){
 static void submit_internal_event(net_internal_event_t event){
 
     int ret = k_msgq_put(&event_queue, &event, K_NO_WAIT);
-    if (ret != 0) {
+    if(ret != 0) {
         LOG_ERR("Failed to queue internal event %d: %d", event, ret);
     }
 }
@@ -183,9 +185,10 @@ static void publish_event(network_event_t event) {
         .timestamp = k_uptime_get_32()
     };
     
-    /* Publish to ZBus */
+    // Publish to ZBus 
     int ret = zbus_chan_pub(&network_event_chan, &msg, K_MSEC(100));
-    if (ret != 0) {
+    if(ret != 0) {
+
         LOG_WRN("Failed to publish event to ZBus: %d", ret);
     }
     LOG_INF("Event: %s (transport=%d)", 
@@ -241,13 +244,16 @@ static void l4_event_handler(struct net_mgmt_event_callback *cb,
                              struct net_if *iface){
 
     switch (mgmt_event) {
+
     case NET_EVENT_L4_CONNECTED:
-        LOG_DBG("NET_EVENT_L4_CONNECTED");
+
+        LOG_INF("NET_EVENT_L4_CONNECTED");
         submit_internal_event(NET_INTERNAL_EVENT_IP_ACQUIRED);
         break;
         
     case NET_EVENT_L4_DISCONNECTED:
-        LOG_DBG("NET_EVENT_L4_DISCONNECTED");
+
+        LOG_INF("NET_EVENT_L4_DISCONNECTED");
         submit_internal_event(NET_INTERNAL_EVENT_IP_LOST);
         break;
         
@@ -375,6 +381,7 @@ static int enable_transport(network_type_t transport){
     int ret = 0;
     LOG_INF("Enabling transport: %d", transport);
     switch (transport) {
+
     case NETWORK_TYPE_WIFI:
 
         ret = wifi_service_enable();
@@ -386,7 +393,6 @@ static int enable_transport(network_type_t transport){
                          K_NO_WAIT);
         }
         break;
-        
     case NETWORK_TYPE_LTE:
 
         ret = lte_service_enable();
@@ -398,7 +404,6 @@ static int enable_transport(network_type_t transport){
                          K_NO_WAIT);
         }
         break;
-        
     default:
         ret = -EINVAL;
         break;
@@ -512,16 +517,16 @@ static void handle_state_initializing(net_internal_event_t event){
 
             set_state(NET_STATE_WIFI_ACTIVE);
             nm_state.active_transport = NETWORK_TYPE_WIFI;
-            publish_event(NETWORK_EVENT_WIFI_ACTIVE);
+            //publish_event(NETWORK_EVENT_WIFI_ACTIVE);
         } else if (nm_state.current_state == NET_STATE_LTE_CONNECTING ||
                    lte_service_is_connected()) {
 
             set_state(NET_STATE_LTE_ACTIVE);
             nm_state.active_transport = NETWORK_TYPE_LTE;
-            publish_event(NETWORK_EVENT_LTE_ACTIVE);
+            //publish_event(NETWORK_EVENT_LTE_ACTIVE);
         }
         publish_event(NETWORK_EVENT_ONLINE);
-        publish_event(NETWORK_EVENT_IP_ACQUIRED);
+        //publish_event(NETWORK_EVENT_IP_ACQUIRED);
         break;
         
     case NET_INTERNAL_EVENT_TIMEOUT:
@@ -555,18 +560,20 @@ static void handle_state_initializing(net_internal_event_t event){
 static void handle_state_wifi_connecting(net_internal_event_t event){
 
     switch (event) {
+
     case NET_INTERNAL_EVENT_WIFI_CONNECTED:
-        LOG_DBG("WiFi associated, waiting for IP");
+        LOG_INF("WiFi associated, waiting for IP");
         break;
         
     case NET_INTERNAL_EVENT_IP_ACQUIRED:
+
         k_timer_stop(&connection_timer);
         set_state(NET_STATE_WIFI_ACTIVE);
+
         nm_state.active_transport = NETWORK_TYPE_WIFI;
-        publish_event(NETWORK_EVENT_WIFI_ACTIVE);
+        //publish_event(NETWORK_EVENT_WIFI_ACTIVE);
         publish_event(NETWORK_EVENT_ONLINE);
-        publish_event(NETWORK_EVENT_IP_ACQUIRED);
-        
+        //publish_event(NETWORK_EVENT_IP_ACQUIRED);
         //Start recovery monitoring if not on primary 
         if(get_primary_transport() != NETWORK_TYPE_WIFI) {
 
@@ -578,11 +585,11 @@ static void handle_state_wifi_connecting(net_internal_event_t event){
         
     case NET_INTERNAL_EVENT_TIMEOUT:
     case NET_INTERNAL_EVENT_WIFI_FAILED:
+
         k_timer_stop(&connection_timer);
         wifi_service_disable();
-        
         /* Try failover */
-        if (is_transport_allowed(NETWORK_TYPE_LTE)) {
+        if(is_transport_allowed(NETWORK_TYPE_LTE)) {
 
             set_state(NET_STATE_FAILOVER);
             nm_state.failover_count++;
@@ -611,22 +618,23 @@ static void handle_state_wifi_active(net_internal_event_t event){
     switch (event) {
     case NET_INTERNAL_EVENT_WIFI_DISCONNECTED:
     case NET_INTERNAL_EVENT_IP_LOST:
+
         LOG_WRN("WiFi connection lost");
-        publish_event(NETWORK_EVENT_IP_LOST);
+        //publish_event(NETWORK_EVENT_IP_LOST);
         nm_state.active_transport = NETWORK_TYPE_NONE;
-        
+        publish_event(NETWORK_EVENT_OFFLINE);
         //Attempt failover 
         if (is_transport_allowed(NETWORK_TYPE_LTE)) {
             set_state(NET_STATE_FAILOVER);
             nm_state.failover_count++;
-            publish_event(NETWORK_EVENT_FAILOVER_STARTED);
-            publish_event(NETWORK_EVENT_OFFLINE);
+            // publish_event(NETWORK_EVENT_FAILOVER_STARTED);
+            // publish_event(NETWORK_EVENT_OFFLINE);
             enable_transport(NETWORK_TYPE_LTE);
         } else {
 
             // Try to reconnect WiFi 
             set_state(NET_STATE_WIFI_CONNECTING);
-            publish_event(NETWORK_EVENT_OFFLINE);
+            //publish_event(NETWORK_EVENT_OFFLINE);
             wifi_service_enable();
             k_timer_start(&connection_timer,
                          K_SECONDS(CONFIG_NETWORK_MANAGER_CONN_TIMEOUT_SEC),
@@ -648,14 +656,17 @@ static void handle_state_wifi_active(net_internal_event_t event){
     case NET_INTERNAL_EVENT_POLICY_CHANGED:
 
         // Re-evaluate current connection 
-        if (!is_transport_allowed(NETWORK_TYPE_WIFI)) {
+        if(!is_transport_allowed(NETWORK_TYPE_WIFI)) {
+
             wifi_service_disable();
             nm_state.active_transport = NETWORK_TYPE_NONE;
-            publish_event(NETWORK_EVENT_IP_LOST);
-            
-            if (is_transport_allowed(NETWORK_TYPE_LTE)) {
+            publish_event(NETWORK_EVENT_OFFLINE);
+            //publish_event(NETWORK_EVENT_IP_LOST);
+            if(is_transport_allowed(NETWORK_TYPE_LTE)) {
+
                 enable_transport(NETWORK_TYPE_LTE);
             } else {
+
                 set_state(NET_STATE_NO_NETWORK);
                 publish_event(NETWORK_EVENT_OFFLINE);
             }
@@ -686,9 +697,9 @@ static void handle_state_lte_connecting(net_internal_event_t event){
         k_timer_stop(&connection_timer);
         set_state(NET_STATE_LTE_ACTIVE);
         nm_state.active_transport = NETWORK_TYPE_LTE;
-        publish_event(NETWORK_EVENT_LTE_ACTIVE);
+        //publish_event(NETWORK_EVENT_LTE_ACTIVE);
         publish_event(NETWORK_EVENT_ONLINE);
-        publish_event(NETWORK_EVENT_IP_ACQUIRED);
+        //publish_event(NETWORK_EVENT_IP_ACQUIRED);
         
         //Start recovery monitoring if not on primary 
         if (get_primary_transport() != NETWORK_TYPE_LTE) {
@@ -703,6 +714,7 @@ static void handle_state_lte_connecting(net_internal_event_t event){
         k_timer_stop(&connection_timer);
         lte_service_disable();
         
+        publish_event(NETWORK_EVENT_OFFLINE);
         /* Try failover */
         if (is_transport_allowed(NETWORK_TYPE_WIFI)) {
             set_state(NET_STATE_FAILOVER);
@@ -711,7 +723,7 @@ static void handle_state_lte_connecting(net_internal_event_t event){
             enable_transport(NETWORK_TYPE_WIFI);
         } else {
             set_state(NET_STATE_NO_NETWORK);
-            publish_event(NETWORK_EVENT_OFFLINE);
+            //publish_event(NETWORK_EVENT_OFFLINE);
         }
         break;
         
@@ -731,21 +743,23 @@ static void handle_state_lte_active(net_internal_event_t event){
     switch (event) {
     case NET_INTERNAL_EVENT_LTE_DISCONNECTED:
     case NET_INTERNAL_EVENT_IP_LOST:
+
         LOG_WRN("LTE connection lost");
-        publish_event(NETWORK_EVENT_IP_LOST);
+        //publish_event(NETWORK_EVENT_IP_LOST);
+        publish_event(NETWORK_EVENT_OFFLINE);
         nm_state.active_transport = NETWORK_TYPE_NONE;
         
         /* Attempt failover */
         if (is_transport_allowed(NETWORK_TYPE_WIFI)) {
             set_state(NET_STATE_FAILOVER);
             nm_state.failover_count++;
-            publish_event(NETWORK_EVENT_FAILOVER_STARTED);
-            publish_event(NETWORK_EVENT_OFFLINE);
+            // publish_event(NETWORK_EVENT_FAILOVER_STARTED);
+            // publish_event(NETWORK_EVENT_OFFLINE);
             enable_transport(NETWORK_TYPE_WIFI);
         } else {
             /* Try to reconnect LTE */
             set_state(NET_STATE_LTE_CONNECTING);
-            publish_event(NETWORK_EVENT_OFFLINE);
+            //publish_event(NETWORK_EVENT_OFFLINE);
             lte_service_enable();
             k_timer_start(&connection_timer,
                          K_SECONDS(CONFIG_NETWORK_MANAGER_CONN_TIMEOUT_SEC),
@@ -765,16 +779,17 @@ static void handle_state_lte_active(net_internal_event_t event){
         
     case NET_INTERNAL_EVENT_POLICY_CHANGED:
         /* Re-evaluate current connection */
-        if (!is_transport_allowed(NETWORK_TYPE_LTE)) {
+        if(!is_transport_allowed(NETWORK_TYPE_LTE)) {
+
             lte_service_disable();
             nm_state.active_transport = NETWORK_TYPE_NONE;
-            publish_event(NETWORK_EVENT_IP_LOST);
-            
+            //publish_event(NETWORK_EVENT_IP_LOST);
+            publish_event(NETWORK_EVENT_OFFLINE);
             if (is_transport_allowed(NETWORK_TYPE_WIFI)) {
                 enable_transport(NETWORK_TYPE_WIFI);
             } else {
                 set_state(NET_STATE_NO_NETWORK);
-                publish_event(NETWORK_EVENT_OFFLINE);
+                //publish_event(NETWORK_EVENT_OFFLINE);
             }
         }
         break;
@@ -805,21 +820,21 @@ static void handle_state_failover(net_internal_event_t event){
 
             set_state(NET_STATE_WIFI_ACTIVE);
             nm_state.active_transport = NETWORK_TYPE_WIFI;
-            publish_event(NETWORK_EVENT_WIFI_ACTIVE);
+            //publish_event(NETWORK_EVENT_WIFI_ACTIVE);
             // Disable LTE if it was the failed transport 
             lte_service_disable();
         } else if (lte_service_is_connected()) {
 
             set_state(NET_STATE_LTE_ACTIVE);
             nm_state.active_transport = NETWORK_TYPE_LTE;
-            publish_event(NETWORK_EVENT_LTE_ACTIVE);
+            //publish_event(NETWORK_EVENT_LTE_ACTIVE);
             // Disable WiFi if it was the failed transport 
             wifi_service_disable();
         }
         
         publish_event(NETWORK_EVENT_TRANSPORT_CHANGED);
-        publish_event(NETWORK_EVENT_ONLINE);
-        publish_event(NETWORK_EVENT_IP_ACQUIRED);
+        // publish_event(NETWORK_EVENT_ONLINE);
+        // publish_event(NETWORK_EVENT_IP_ACQUIRED);
         
         //Start recovery timer to check for primary 
         k_timer_start(&recovery_timer,
@@ -888,13 +903,13 @@ static void handle_state_recovery(net_internal_event_t event){
             lte_service_disable();
             set_state(NET_STATE_WIFI_ACTIVE);
             nm_state.active_transport = NETWORK_TYPE_WIFI;
-            publish_event(NETWORK_EVENT_WIFI_ACTIVE);
+            //publish_event(NETWORK_EVENT_WIFI_ACTIVE);
         } else if (primary == NETWORK_TYPE_LTE && lte_service_is_connected()) {
 
             wifi_service_disable();
             set_state(NET_STATE_LTE_ACTIVE);
             nm_state.active_transport = NETWORK_TYPE_LTE;
-            publish_event(NETWORK_EVENT_LTE_ACTIVE);
+            //publish_event(NETWORK_EVENT_LTE_ACTIVE);
         }
         
         publish_event(NETWORK_EVENT_TRANSPORT_CHANGED);
@@ -923,7 +938,7 @@ static void handle_state_recovery(net_internal_event_t event){
         k_timer_stop(&recovery_timer);
         nm_state.recovery_pending = false;
         nm_state.active_transport = NETWORK_TYPE_NONE;
-        publish_event(NETWORK_EVENT_IP_LOST);
+        //publish_event(NETWORK_EVENT_IP_LOST);
         publish_event(NETWORK_EVENT_OFFLINE);
         
         set_state(NET_STATE_FAILOVER);
@@ -1023,11 +1038,11 @@ int network_manager_init(void){
     //Register transport callbacks 
     wifi_service_register_callback(on_wifi_event, NULL);
     lte_service_register_callback(on_lte_event, NULL);
-    /* Register Zephyr network management events */
-    net_mgmt_init_event_callback(&l4_cb, l4_event_handler,
-                                  NET_EVENT_L4_CONNECTED |
-                                  NET_EVENT_L4_DISCONNECTED);
-    net_mgmt_add_event_callback(&l4_cb);
+    // /* Register Zephyr network management events */
+    // net_mgmt_init_event_callback(&l4_cb, l4_event_handler,
+    //                               NET_EVENT_L4_CONNECTED |
+    //                               NET_EVENT_L4_DISCONNECTED);
+    // net_mgmt_add_event_callback(&l4_cb);
 
     state_machine_tid = k_thread_create(&state_machine_thread_data,
                                          state_machine_stack,

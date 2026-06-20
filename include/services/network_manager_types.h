@@ -76,15 +76,15 @@ typedef enum {
 
     NETWORK_EVENT_OFFLINE,
 
-    NETWORK_EVENT_WIFI_ACTIVE,
+    //NETWORK_EVENT_WIFI_ACTIVE,
 
-    NETWORK_EVENT_LTE_ACTIVE,
+    //NETWORK_EVENT_LTE_ACTIVE,
 
     NETWORK_EVENT_TRANSPORT_CHANGED,
 
-    NETWORK_EVENT_IP_ACQUIRED,
+    //NETWORK_EVENT_IP_ACQUIRED,
 
-    NETWORK_EVENT_IP_LOST,
+    //NETWORK_EVENT_IP_LOST,
 
     NETWORK_EVENT_FAILOVER_STARTED,
 
@@ -210,6 +210,8 @@ typedef struct {
     network_type_t transport;
 
     net_state_t state;
+
+    char ip_address[46];
 
     int error_code;
 

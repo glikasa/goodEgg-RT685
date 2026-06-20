@@ -1,6 +1,7 @@
 
 #include "zephyr/device.h"
 #include "zephyr/net/net_ip.h"
+#include "zephyr/net/wifi.h"
 #include <stdint.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -83,14 +84,13 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
         return;
     }
     switch (mgmt_event) {
+
     case NET_EVENT_WIFI_SCAN_RESULT:
         LOG_DBG("WiFi scan result");
         break;
-        
     case NET_EVENT_WIFI_SCAN_DONE:
         LOG_DBG("WiFi scan done");
         break;
-        
     case NET_EVENT_WIFI_CONNECT_RESULT: {
 
             const struct wifi_status *status = (const struct wifi_status *)cb->info;
@@ -107,7 +107,6 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
             }
         }
         break;
-        
     case NET_EVENT_WIFI_DISCONNECT_RESULT:
 
         LOG_INF("WiFi disconnected");
@@ -173,6 +172,52 @@ static void ipv4_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 /* Public API Implementation                                                 */
 /*===========================================================================*/
 
+struct iface_search_ctx {
+    const char *name;
+    struct net_if *result;
+};
+
+static void find_iface_cb(struct net_if *iface, void *user_data){
+
+    struct iface_search_ctx *ctx = user_data;
+    char name[32];
+    if(net_if_get_name(iface, name, sizeof(name)) == 0) {
+
+        if(strcmp(name, ctx->name) == 0) {
+            ctx->result = iface;
+        }
+    }
+}
+
+struct net_if *find_iface_by_name(const char *name){
+
+    struct iface_search_ctx ctx = {
+        .name = name,
+        .result = NULL,
+    };
+
+    net_if_foreach(find_iface_cb, &ctx);
+    return ctx.result;
+}
+
+static void iface_cb(struct net_if *iface, void *user_data){
+
+    struct net_if **result = user_data;
+    const struct device *dev = net_if_get_device(iface);
+
+    if(dev && strcmp(dev->name, "sta_if") == 0) {
+        *result = iface;
+    }
+}
+
+struct net_if *get_wifi_iface(void){
+
+    struct net_if *iface = NULL;
+    net_if_foreach(iface_cb, &iface);
+    return iface;
+}
+
+
 int wifi_service_init(void){
 
     if(wifi_state.initialized) {
@@ -181,12 +226,9 @@ int wifi_service_init(void){
     }
     LOG_INF("Initializing WiFi service");
     memset(&wifi_state, 0, sizeof(wifi_state));
-    //Get WiFi interface 
-    const struct device *esp_hosted_dev = DEVICE_DT_GET(DT_NODELABEL(esp32));
-    wifi_state.iface = net_if_lookup_by_dev(esp_hosted_dev);//net_if_get_default();
-    
-    /* In a real implementation, find the ESP-hosted interface specifically */
-    /* wifi_state.iface = net_if_get_by_index(wifi_if_index); */
+
+    wifi_state.iface = get_wifi_iface();
+
     if(!wifi_state.iface) {
 
         LOG_ERR("No WiFi interface found");
@@ -258,6 +300,7 @@ int wifi_service_enable(void) {
             .psk_length = strlen(wifi_state.credentials.password),
             .channel = WIFI_CHANNEL_ANY,
             .security = wifi_state.credentials.security_type,
+            .mfp = WIFI_MFP_OPTIONAL
         };
         update_connection_state(WIFI_CONN_ASSOCIATING);
         int ret = net_mgmt(NET_REQUEST_WIFI_CONNECT, wifi_state.iface,
