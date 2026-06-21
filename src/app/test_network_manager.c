@@ -423,7 +423,7 @@ static void test_sequence_work_handler(struct k_work *work)
         LOG_INF("Disabling WiFi to simulate connection loss...");
         wifi_service_disable();
         LOG_INF("→ Expecting: FAILOVER to LTE");
-        k_work_schedule(&test_sequence_work, K_SECONDS(5));
+        k_work_schedule(&test_sequence_work, K_SECONDS(8));
         break;
         
     case 3:

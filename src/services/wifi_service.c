@@ -20,6 +20,8 @@ typedef struct {
 
     bool enabled;
 
+    bool connected;
+
     wifi_conn_state_t state;
     
     struct net_if *iface;
@@ -93,10 +95,16 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
         break;
     case NET_EVENT_WIFI_CONNECT_RESULT: {
 
+            if(wifi_state.connected) {
+
+                break;
+            }
             const struct wifi_status *status = (const struct wifi_status *)cb->info;
             if(status->status == 0) {
 
                 LOG_INF("WiFi connected");
+                wifi_state.connected = true; 
+                net_dhcpv4_start(iface);
                 update_connection_state(WIFI_CONN_CONNECTED);
                 notify_event(NET_INTERNAL_EVENT_WIFI_CONNECTED);
             } else {
@@ -110,6 +118,7 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
     case NET_EVENT_WIFI_DISCONNECT_RESULT:
 
         LOG_INF("WiFi disconnected");
+        wifi_state.connected = false;
         update_connection_state(WIFI_CONN_DISCONNECTED);
         wifi_state.rssi = 0;
         memset(wifi_state.ip_address, 0, sizeof(wifi_state.ip_address));
@@ -271,6 +280,7 @@ int wifi_service_init(void){
     //     wifi_service_set_credentials(&creds);
     // }
     wifi_state.initialized = true;
+    wifi_state.connected = false;
     wifi_state.state = WIFI_CONN_DISCONNECTED;
     LOG_INF("WiFi service initialized");
     return 0;
