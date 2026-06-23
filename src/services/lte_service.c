@@ -49,6 +49,13 @@ static void modem_event_handler(const modem_event_data_t *event_data,
     case MODEM_EVENT_REGISTERED:
         LOG_INF("Modem registered (%s)", 
                 modem_reg_status_str(event_data->data.registration.status));
+        if(!modem_is_connected()) {
+       
+            if(modem_connect() != 0) {
+
+                LOG_ERR("Modem connection reqeust failed");
+            }
+        }
         internal_event = NET_INTERNAL_EVENT_LTE_REGISTERED;
         break;
         
@@ -123,7 +130,8 @@ int lte_service_enable(void) {
 
         //Need to power on first 
         ret = modem_power_on();
-        if (ret < 0) {
+        if(ret < 0) {
+
             LOG_ERR("Modem power on failed: %d", ret);
             k_mutex_unlock(&lte_mutex);
             return ret;
