@@ -18,5 +18,5 @@ project(goodEgg-RT685)
 
 target_include_directories(app PRIVATE include)
 
-target_sources(app PRIVATE src/services/network_manager.c src/services/lte_service.c src/services/wifi_credentials.c src/services/wifi_service.c src/app/test_network_manager.c)
+target_sources(app PRIVATE src/services/network_manager.c src/services/lte_service.c src/services/wifi_credentials.c src/services/wifi_service.c src/services/mqtt_manager.c src/app/test_network_manager.c)
 
