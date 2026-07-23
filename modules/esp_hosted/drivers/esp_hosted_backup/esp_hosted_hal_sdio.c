@@ -243,7 +243,6 @@ int esp_hosted_hal_init(const struct device *dev) {
     const esp_hosted_config_t *config = dev->config;
     esp_hosted_data_t *data = dev->data;
     int ret;
-    uint8_t reg_val;
 
     LOG_INF("Starting ESP SDIO initialization...");
     if(!device_is_ready(config->sdhc_dev)) {
@@ -256,9 +255,9 @@ int esp_hosted_hal_init(const struct device *dev) {
     LOG_INF("Resetting ESP32 slave...");
     gpio_pin_configure_dt(&config->reset_gpio, GPIO_OUTPUT_INACTIVE);
     gpio_pin_set_dt(&config->reset_gpio, 1);  /* Assert reset */
-    k_msleep(200);
+    k_msleep(100);
     gpio_pin_set_dt(&config->reset_gpio, 0);  /* Deassert reset */
-    k_msleep(5000);  /* Wait for ESP32 boot */
+    k_msleep(500);  /* Wait for ESP32 boot */
 
     /* Initialize SD/SDIO (includes CMD5, CMD3, CMD7) */
     ret = sd_init(config->sdhc_dev, &data->card);

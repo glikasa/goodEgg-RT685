@@ -122,6 +122,43 @@ typedef enum {
 /**
  * @brief Internal events for state machine
  */
+
+typedef enum {
+
+    NMGR_IEVT_NONE,
+
+    NMGR_IEVT_START,
+
+    NMGR_IEVT_STOP,
+
+    NMGR_IEVT_WIFI_CONNECTED,
+
+    NMGR_IEVT_WIFI_DISCONNECTED,
+
+    NMGR_IEVT_WIFI_FAILED,
+
+    NMGR_IEVT_IP_ACQUIRED,
+
+    NMGR_IEVT_IP_LOST,
+
+    NMGR_IEVT_LTE_REGISTERED,
+
+    NMGR_IEVT_LTE_CONNECTED,
+
+    NMGR_IEVT_LTE_DISCONNECTED,
+
+    NMGR_IEVT_LTE_FAILED,
+
+    NMGR_IEVT_CONNECT_TIMEOUT,
+
+    NMGR_IEVT_POLICY_CHANGED,
+
+    NMGR_IEVT_RECOVERY_CHECK,
+
+    NMGR_IEVT_COUNT,
+
+} nmgr_ievt_t;
+
 typedef enum {
 
     NET_INTERNAL_EVENT_NONE = 0,

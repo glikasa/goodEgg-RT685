@@ -1,4 +1,5 @@
 
+#include "services/network_manager_types.h"
 #include "zephyr/device.h"
 #include "zephyr/net/net_ip.h"
 #include "zephyr/net/wifi.h"
@@ -11,6 +12,8 @@
 #include <services/wifi_service.h>
 #include <services/wifi_credentials.h>
 
+#define WIFI_IFACE_NAME_LEN      8
+
 LOG_MODULE_REGISTER(wifi_svc, CONFIG_NETWORK_MANAGER_LOG_LEVEL);
 
 // WiFi service state 
@@ -20,7 +23,7 @@ typedef struct {
 
     bool enabled;
 
-    bool connected;
+    volatile bool connected;
 
     wifi_conn_state_t state;
     
@@ -28,8 +31,6 @@ typedef struct {
     
     wifi_event_callback_t callback;
 
-    void *callback_user_data;
-    
     //Credentials 
     wifi_credentials_t credentials;
 
@@ -57,11 +58,11 @@ K_MUTEX_DEFINE(wifi_mutex);
 /* Helper Functions                                                          */
 /*===========================================================================*/
 
-static void notify_event(net_internal_event_t event){
+static void notify_event(nmgr_ievt_t event){
 
     if(wifi_state.callback) {
 
-        wifi_state.callback(event, wifi_state.callback_user_data);
+        wifi_state.callback(event);
     }
 }
 
@@ -85,7 +86,7 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 
         return;
     }
-    switch (mgmt_event) {
+    switch(mgmt_event) {
 
     case NET_EVENT_WIFI_SCAN_RESULT:
         LOG_DBG("WiFi scan result");
@@ -106,25 +107,28 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
                 wifi_state.connected = true; 
                 net_dhcpv4_start(iface);
                 update_connection_state(WIFI_CONN_CONNECTED);
-                notify_event(NET_INTERNAL_EVENT_WIFI_CONNECTED);
+                notify_event(NMGR_IEVT_WIFI_CONNECTED);
             } else {
 
                 LOG_ERR("WiFi connection failed: %d", status->status);
                 update_connection_state(WIFI_CONN_DISCONNECTED);
-                notify_event(NET_INTERNAL_EVENT_WIFI_FAILED);
+                notify_event(NMGR_IEVT_WIFI_FAILED);
             }
         }
         break;
     case NET_EVENT_WIFI_DISCONNECT_RESULT:
 
+        if(!wifi_state.connected) {
+
+            break;
+        }
         LOG_INF("WiFi disconnected");
         wifi_state.connected = false;
         update_connection_state(WIFI_CONN_DISCONNECTED);
         wifi_state.rssi = 0;
         memset(wifi_state.ip_address, 0, sizeof(wifi_state.ip_address));
-        notify_event(NET_INTERNAL_EVENT_WIFI_DISCONNECTED);
+        notify_event(NMGR_IEVT_WIFI_DISCONNECTED);
         break;
-        
     default:
         break;
     }
@@ -138,7 +142,7 @@ static void ipv4_mgmt_event_handler(struct net_mgmt_event_callback *cb,
     }
     switch (mgmt_event) {
 
-    case NET_EVENT_IPV4_ADDR_ADD:
+    case NET_EVENT_IPV4_ADDR_ADD: {
 
         LOG_INF("WiFi IPv4 address acquired");
         update_connection_state(WIFI_CONN_READY);
@@ -158,18 +162,13 @@ static void ipv4_mgmt_event_handler(struct net_mgmt_event_callback *cb,
                 }
             }
         }
-        notify_event(NET_INTERNAL_EVENT_IP_ACQUIRED);
+        notify_event(NMGR_IEVT_IP_ACQUIRED);
         break;
-        
+    }
     case NET_EVENT_IPV4_ADDR_DEL:
-
-        LOG_INF("WiFi IPv4 address lost");
-        memset(wifi_state.ip_address, 0, sizeof(wifi_state.ip_address));
-        if(wifi_state.state == WIFI_CONN_READY) {
-
-            update_connection_state(WIFI_CONN_CONNECTED);
-        }
-        notify_event(NET_INTERNAL_EVENT_IP_LOST);
+       
+        update_connection_state(WIFI_CONN_CONNECTED);
+        notify_event(NMGR_IEVT_IP_LOST);
         break;
         
     default:
@@ -177,49 +176,17 @@ static void ipv4_mgmt_event_handler(struct net_mgmt_event_callback *cb,
     }
 }
 
-/*===========================================================================*/
-/* Public API Implementation                                                 */
-/*===========================================================================*/
-
-struct iface_search_ctx {
-    const char *name;
-    struct net_if *result;
-};
-
-static void find_iface_cb(struct net_if *iface, void *user_data){
-
-    struct iface_search_ctx *ctx = user_data;
-    char name[32];
-    if(net_if_get_name(iface, name, sizeof(name)) == 0) {
-
-        if(strcmp(name, ctx->name) == 0) {
-            ctx->result = iface;
-        }
-    }
-}
-
-struct net_if *find_iface_by_name(const char *name){
-
-    struct iface_search_ctx ctx = {
-        .name = name,
-        .result = NULL,
-    };
-
-    net_if_foreach(find_iface_cb, &ctx);
-    return ctx.result;
-}
 
 static void iface_cb(struct net_if *iface, void *user_data){
 
     struct net_if **result = user_data;
     const struct device *dev = net_if_get_device(iface);
-
     if(dev && strcmp(dev->name, "sta_if") == 0) {
         *result = iface;
     }
 }
 
-struct net_if *get_wifi_iface(void){
+static struct net_if *get_wifi_iface(void){
 
     struct net_if *iface = NULL;
     net_if_foreach(iface_cb, &iface);
@@ -422,10 +389,8 @@ int wifi_service_set_credentials(const wifi_credentials_t *creds) {
     return 0;
 }
 
-int wifi_service_register_callback(wifi_event_callback_t callback, 
-                                    void *user_data) {
+int wifi_service_register_callback(wifi_event_callback_t callback) {
     wifi_state.callback = callback;
-    wifi_state.callback_user_data = user_data;
     return 0;
 }
 
@@ -440,3 +405,9 @@ int wifi_service_scan(void){
     return net_mgmt(NET_REQUEST_WIFI_SCAN, wifi_state.iface,
                    &params, sizeof(params));
 }
+
+struct net_if *wifi_get_net_iface(void) {
+
+    return wifi_state.iface;
+}
+

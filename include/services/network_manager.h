@@ -21,7 +21,7 @@
  *
  * @return 0 on success, negative errno on failure
  */
-int network_manager_init(void);
+//int network_manager_init(void);
 
 /**
  * @brief Start the Network Manager
@@ -179,5 +179,11 @@ const char *network_manager_event_str(network_event_t event);
  */
 const char *network_manager_policy_str(network_policy_t policy);
 
+/**
+ * @brief Get the network interface for name of the active netork
+ * @return Pointer to net_if, or NULL if not initialized
+ */
+
+const char* network_get_active_iface_name();
 
 #endif /* NETWORK_MANAGER_H */

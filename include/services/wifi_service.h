@@ -3,6 +3,7 @@
 #ifndef WIFI_SERVICE_H
 #define WIFI_SERVICE_H
 
+#include "zephyr/net/net_if.h"
 #include <zephyr/kernel.h>
 #include <services/network_manager_types.h>
 
@@ -10,7 +11,7 @@
 /**
  * @brief WiFi service event callback type
  */
-typedef void (*wifi_event_callback_t)(net_internal_event_t event, void *user_data);
+typedef void (*wifi_event_callback_t)(nmgr_ievt_t event);
 
 /**
  * @brief WiFi connection state
@@ -135,10 +136,9 @@ int wifi_service_set_credentials(const wifi_credentials_t *creds);
  * @brief Register event callback
  *
  * @param callback Callback function
- * @param user_data User data
  * @return 0 on success, negative errno on failure
  */
-int wifi_service_register_callback(wifi_event_callback_t callback, void *user_data);
+int wifi_service_register_callback(wifi_event_callback_t callback);
 
 /**
  * @brief Trigger network scan
@@ -147,5 +147,10 @@ int wifi_service_register_callback(wifi_event_callback_t callback, void *user_da
  */
 int wifi_service_scan(void);
 
+/**
+ * @brief Get the network interface for the wifi
+ * @return Pointer to net_if, or NULL if not initialized
+ */
+struct net_if *wifi_get_net_iface(void);
 
 #endif /* WIFI_SERVICE_H */

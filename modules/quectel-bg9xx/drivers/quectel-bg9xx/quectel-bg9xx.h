@@ -41,6 +41,7 @@
 #define MDM_WAIT_FOR_RSSI_DELAY		  K_SECONDS(2)
 #define BUF_ALLOC_TIMEOUT		  K_SECONDS(1)
 #define MDM_MAX_BOOT_TIME		  K_SECONDS(50)
+#define MDM_SETUP_TIMEOUT		  K_SECONDS(15)
 #define MDM_PDP_TIMEOUT			  K_SECONDS(60)
 #define MDM_POWER_OFF_TIMEOUT		  K_SECONDS(30)
 
@@ -74,133 +75,158 @@ enum mdm_control_pins {
 #endif
 };
 
-/* Internal work items */
-typedef enum {
-    MODEM_WORK_POWER_ON,
-    MODEM_WORK_POWER_OFF,
-    MODEM_WORK_CONNECT,
-    MODEM_WORK_DISCONNECT,
-    MODEM_WORK_RSSI_QUERY,
-    MODEM_WORK_REGISTRATION_CHECK
-} modem_work_type_t;
+
+/* Socket read data structure */
+struct socket_read_data {
+    char *recv_buf;
+    size_t recv_buf_len;
+    size_t recv_read_len;
+    struct sockaddr *recv_addr;
+};
 
 
-/* driver data */
+/*===========================================================================*/
+/* Modem Data Structure                                                      */
+/*===========================================================================*/
 struct modem_data {
-	struct net_if *net_iface;
-	uint8_t mac_addr[6];
 
-	/* modem interface */
-	struct modem_iface_uart_data iface_data;
-	uint8_t iface_rb_buf[MDM_MAX_DATA_LENGTH];
+    bool initialized;
 
-	/* modem cmds */
-	struct modem_cmd_handler_data cmd_handler_data;
-	uint8_t cmd_match_buf[MDM_RECV_BUF_SIZE + 1];
+    bool powered_on;
 
-	/* socket data */
-	struct modem_socket_config socket_config;
-	struct modem_socket sockets[MDM_MAX_SOCKETS];
-
-	/* modem data */
-	char mdm_manufacturer[MDM_MANUFACTURER_LENGTH];
-	char mdm_model[MDM_MODEL_LENGTH];
-	char mdm_revision[MDM_REVISION_LENGTH];
-	char mdm_imei[MDM_IMEI_LENGTH];
-	char mdm_firmware[MDM_REVISION_LENGTH];
-#if defined(CONFIG_MODEM_SIM_NUMBERS)
-	//char mdm_sim_status[16];
-	char mdm_imsi[MDM_IMSI_LENGTH];
-	char mdm_iccid[MDM_ICCID_LENGTH];
-#endif /* #if defined(CONFIG_MODEM_SIM_NUMBERS) */
-	int mdm_rssi;
-
-	/* bytes written to socket in last transaction */
-	int sock_written;
-
-	/* Socket from which we are currently reading data. */
-	int sock_fd;
-
-	/* Semaphore(s) */
-	struct k_sem sem_response;
-	struct k_sem sem_tx_ready;
-	struct k_sem sem_sock_conn;
-#if !DT_INST_NODE_HAS_PROP(0, mdm_reset_gpios)
-	struct k_sem sem_pin_busy;
-#endif
-    struct k_sem sem_state_change;
-    /*state management */
-    modem_state_t state;
-    modem_state_t target_state;
-    modem_error_t last_error;
-    struct k_mutex state_mutex;
-
-    /* SIM information */
     bool sim_ready;
+
+    /* Modem info */
+    char mdm_manufacturer[MDM_MANUFACTURER_LENGTH];
+    char mdm_model[MDM_MODEL_LENGTH];
+    char mdm_revision[MDM_REVISION_LENGTH];
+    char mdm_imei[MDM_IMEI_LENGTH];
+    char mdm_firmware[MDM_REVISION_LENGTH];
+#if defined(CONFIG_MODEM_SIM_NUMBERS)
     char mdm_sim_status[16];
+    char mdm_imsi[MDM_IMSI_LENGTH];
+    char mdm_iccid[MDM_ICCID_LENGTH];
+#endif /* #if defined(CONFIG_MODEM_SIM_NUMBERS) */
 
-    /*network status */
+    /* Network status */
     modem_reg_status_t registration;
+    int16_t mdm_rssi;
 
-    /*PDP context */
+    /* PDP context */
     bool pdp_active;
     int pdp_context_id;
     int pdp_type;
     char pdp_ip_address[46];
 
-    /* Work items */
-    struct k_work_delayable rssi_query_work;
-    struct k_work power_on_work;
-    struct k_work power_off_work;
-    struct k_work connect_work;
-    struct k_work disconnect_work;
-    struct k_work_delayable registration_work;
+    /* Error tracking */
+    modem_error_t last_error;
 
-    /* RSSI monitoring */
-    bool rssi_monitor_active;
-    uint32_t rssi_interval_sec;
+    /* Network interface */
+    struct net_if *net_iface;
+    uint8_t mac_addr[6];
 
-    /* Callback */
-    modem_event_callback_t event_callback;
-    void *callback_user_data;
+    /* Sockets */
+    struct modem_socket sockets[MDM_MAX_SOCKETS];
+    struct modem_socket_config socket_config;
 
-    /* Flags */
-    bool initialized;
-    bool powered_on;
+    /* bytes written to socket in last transaction */
+    int sock_written;
+
+    /* Socket from which we are currently reading data. */
+    int sock_fd;
+
+    /* Command handler data */
+    struct modem_cmd_handler_data cmd_handler_data;
+    uint8_t cmd_match_buf[MDM_RECV_BUF_SIZE];
+
+    /* UART interface data */
+    struct modem_iface_uart_data iface_data;
+    uint8_t iface_rb_buf[MDM_MAX_DATA_LENGTH];
+
+    /* Synchronization */
+    struct k_sem sem_response;
+    struct k_sem sem_tx_ready;
+    struct k_sem sem_sock_conn;
+#if !DT_INST_NODE_HAS_PROP(0, mdm_reset_gpios)
+    struct k_sem sem_pin_busy;
+#endif
 };
 
-/* Socket read callback data */
-struct socket_read_data {
-	char *recv_buf;
-	size_t recv_buf_len;
-	struct net_sockaddr *recv_addr;
-	uint16_t recv_read_len;
-};
+/*===========================================================================*/
+/* Global Instances (defined in core)                                        */
+/*===========================================================================*/
 
-/* Internal state management */
-void modem_set_state(modem_state_t new_state);
-void modem_set_error(modem_error_t error);
-void modem_notify_event(modem_event_t event);
-void modem_notify_event_with_data(const modem_event_data_t *event_data);
+extern struct modem_data mdata;
+extern struct modem_context mctx;
 
-/* Internal command helpers */
+/* Utility functions */
+int modem_atoi(const char *s, int err_value, const char *desc, const char *func);
+
+/* Command helpers */
 int modem_cmd_send_sync(const char *cmd, k_timeout_t timeout);
 int modem_cmd_send_with_handler(const struct modem_cmd *cmds,
                                  size_t cmds_len,
                                  const char *cmd,
                                  k_timeout_t timeout);
-
-/* Work handlers */
-void modem_power_on_work_handler(struct k_work *work);
-void modem_power_off_work_handler(struct k_work *work);
-void modem_connect_work_handler(struct k_work *work);
-void modem_disconnect_work_handler(struct k_work *work);
-void modem_rssi_query_work_handler(struct k_work *work);
-void modem_registration_work_handler(struct k_work *work);
+int modem_cmd_array_update(const struct setup_cmd *cmds,
+                           size_t cmd_len,
+                           k_timeout_t timeout);
 
 /* Hardware control */
 void modem_pin_power_on(void);
 void modem_pin_power_off(void);
 void modem_pin_reset(void);
+
+/* Status queries (modem_reg_status_t comes from quectel-bg9x-api.h) */
+bool modem_is_pdp_active(void);
+const char *modem_get_ip_addr(void);
+modem_reg_status_t modem_get_registration(void);
+bool modem_is_sim_ready(void);
+
+/* Driver init (registered as the Zephyr device init callback) */
+int modem_init(const struct device *dev);
+
+/*===========================================================================*/
+/* Command sequences owned by core.c (tables use static handlers, so the     */
+/* state machine drives them through these instead of touching the tables)  */
+/*===========================================================================*/
+
+/* Runs the post-RDY setup sequence (ATE0/CMEE/CREG/CPIN/APN). */
+int modem_run_setup_cmds(void);
+
+/* Sends AT+QIACT? and parses the response into mdata.pdp_*. */
+int modem_query_pdp_context(void);
+
+/*Query registration status */
+int modem_request_registration_status();
+
+/*===========================================================================*/
+/* Internal Event Bridge (core.c URC parsing -> lte_modem_manager.c state   */
+/* machine). Not part of the public application API in quectel-bg9x-api.h. */
+/*===========================================================================*/
+
+typedef enum {
+    IEVT_START,
+    IEVT_STOP,
+    IEVT_CONNECT,
+    IEVT_DISCONNECT,
+    IEVT_TIMEOUT,
+    IEVT_RDY,
+    IEVT_POWERED_DOWN,
+    IEVT_SETUP_OK,
+    IEVT_SETUP_FAIL,
+    IEVT_REG_HOME,
+    IEVT_REG_ROAMING,
+    IEVT_REG_SEARCHING,
+    IEVT_REG_DENIED,
+    IEVT_REG_LOST,
+    IEVT_PDP_OK,
+    IEVT_PDP_FAIL,
+    IEVT_PDP_DEACT,
+    IEVT_COUNT,
+} modem_ievt_t;
+
+/* Internal event posting (for URC handlers in core.c) */
+void modem_post_internal_event(modem_ievt_t event);
 
 #endif /* QUECTEL_BG9X_H */

@@ -14,17 +14,13 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/drivers/quectel-bg9x-api.h>
 #include "modem_cmd_handler.h"
+#include "zephyr/sys/clock.h"
 #include "quectel-bg9xx.h"
 
 #define DT_DRV_COMPAT quectel_bg9xx
 
 LOG_MODULE_REGISTER(modem_quectel_bg9xx, CONFIG_MODEM_LOG_LEVEL);
 
-
-
-/*===========================================================================*/
-/* Static Data                                                               */
-/*===========================================================================*/
 
 static struct k_thread modem_rx_thread;
 static struct k_work_q modem_workq;
@@ -165,11 +161,11 @@ static int modem_atoi(const char *s, const int err_value,
 
 //#define ATOI(s_, err_, desc_) modem_atoi(s_, err_, desc_, __func__)
 
-static inline int find_len(char *data)
-{
+static inline int find_len(char *data){
+
     char buf[10] = {0};
-    for (int i = 0; i < 10; i++) {
-        if (data[i] == '\r') {
+    for(int i = 0; i < 10; i++) {
+        if(data[i] == '\r') {
             break;
         }
         buf[i] = data[i];
@@ -205,33 +201,13 @@ void modem_set_error(modem_error_t error){
     }
 }
 
-void modem_notify_event(modem_event_t event){
-
-    modem_event_data_t event_data = {
-        .event = event,
-        .state = mdata.state,
-        .error = mdata.last_error,
-    };
-    modem_notify_event_with_data(&event_data);
-}
-
-void modem_notify_event_with_data(const modem_event_data_t *event_data){
-
-    LOG_DBG("Event: %s (state=%s)",
-            modem_event_str(event_data->event),
-            modem_state_str(event_data->state));
-
-    if(mdata.event_callback) {
-        mdata.event_callback(event_data, mdata.callback_user_data);
-    }
-}
 
 /*===========================================================================*/
 /* Command Helpers                                                           */
 /*===========================================================================*/
 
-int modem_cmd_send_sync(const char *cmd, k_timeout_t timeout)
-{
+int modem_cmd_send_sync(const char *cmd, k_timeout_t timeout){
+
     return modem_cmd_send(&mctx.iface, &mctx.cmd_handler,
                           NULL, 0U, cmd,
                           &mdata.sem_response, timeout);
@@ -245,6 +221,15 @@ int modem_cmd_send_with_handler(const struct modem_cmd *cmds,
     return modem_cmd_send(&mctx.iface, &mctx.cmd_handler,
                           cmds, cmds_len, cmd,
                           &mdata.sem_response, timeout);
+}
+
+int modem_cmd_array_update(const struct setup_cmd * cmds, size_t cmd_len, k_timeout_t timeout) {
+
+   return modem_cmd_handler_setup_cmds(&mctx.iface, 
+                                        &mctx.cmd_handler,
+                                        cmds, cmd_len,
+                                        &mdata.sem_response, 
+                                        timeout);
 }
 
 /*===========================================================================*/
@@ -1585,6 +1570,14 @@ int modem_power_off(void) {
     return 0;
 }
 
+struct net_if *modem_get_net_iface(void){
+
+    if(!mdata.initialized) {
+        return NULL;
+    }
+    return mdata.net_iface;
+}
+
 int modem_connect(void){
 
     if(!mdata.initialized || !mdata.powered_on) {
@@ -1812,7 +1805,8 @@ static int modem_init(const struct device *dev) {
     ret = modem_socket_init(&mdata.socket_config, &mdata.sockets[0],
                             ARRAY_SIZE(mdata.sockets), MDM_BASE_SOCKET_NUM,
                             true, &offload_socket_fd_op_vtable);
-    if (ret < 0) {
+    if(ret < 0) {
+
         LOG_ERR("Socket init failed: %d", ret);
         goto error;
     }
@@ -1833,7 +1827,8 @@ static int modem_init(const struct device *dev) {
 
     ret = modem_cmd_handler_init(&mctx.cmd_handler, &mdata.cmd_handler_data,
                                   &cmd_handler_config);
-    if (ret < 0) {
+    if(ret < 0) {
+
         LOG_ERR("Command handler init failed: %d", ret);
         goto error;
     }
@@ -1908,12 +1903,9 @@ static int modem_init(const struct device *dev) {
                     modem_rx, NULL, NULL, NULL,
                     K_PRIO_COOP(7), 0, K_NO_WAIT);
     k_thread_name_set(&modem_rx_thread, "modem_rx");
-
     mdata.initialized = true;
-
     LOG_INF("Quectel BG9x driver initialized (modem OFF)");
     LOG_INF("Call modem_power_on() to start modem");
-
     return 0;
 
 error:

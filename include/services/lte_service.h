@@ -10,7 +10,7 @@
 /**
  * @brief LTE service event callback type
  */
-typedef void (*lte_event_callback_t)(net_internal_event_t event, void *user_data);
+typedef void (*lte_event_callback_t)(nmgr_ievt_t event);
 
 /**
  * @brief LTE registration status
@@ -98,7 +98,7 @@ int lte_service_get_transport_status(transport_status_t *status);
  * @param user_data User data
  * @return 0 on success, negative errno on failure
  */
-int lte_service_register_callback(lte_event_callback_t callback, void *user_data);
+int lte_service_register_callback(lte_event_callback_t callback);
 
 /**
  * @brief Set low power mode
@@ -107,6 +107,12 @@ int lte_service_register_callback(lte_event_callback_t callback, void *user_data
  * @return 0 on success, negative errno on failure
  */
 int lte_service_set_low_power(bool enable);
+
+/**
+ * @brief Get the network interface for the modem
+ * @return Pointer to net_if, or NULL if not initialized
+ */
+struct net_if *lte_modem_get_net_iface(void);
 
 
 #endif /* LTE_SERVICE_H */
