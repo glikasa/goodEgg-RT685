@@ -433,6 +433,7 @@ static int esp_hosted_send(const struct device *dev, struct net_pkt *pkt) {
 }
 
 static int esp_hosted_recv(struct net_if *iface, void *buf, size_t len) {
+
   int ret = 0;
   struct net_pkt *pkt = NULL;
 #if defined(CONFIG_NET_STATISTICS_WIFI)

@@ -1,4 +1,5 @@
 
+#include "zephyr/net/mqtt.h"
 #include <zephyr/kernel.h>
 #include <services/mqtt_manager.h>
 

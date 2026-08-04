@@ -235,9 +235,9 @@ int esp_hosted_hal_init(const struct device *dev) {
     LOG_INF("Resetting ESP32 slave...");
     gpio_pin_configure_dt(&config->reset_gpio, GPIO_OUTPUT_INACTIVE);
     gpio_pin_set_dt(&config->reset_gpio, 1);  /* Assert reset */
-    k_msleep(400);
+    k_msleep(200);
     gpio_pin_set_dt(&config->reset_gpio, 0);  /* Deassert reset */
-    k_msleep(5000);  /* Wait for ESP32 boot */
+    k_msleep(4000);  /* Wait for ESP32 boot */
 
     /* Initialize SD/SDIO (includes CMD5, CMD3, CMD7) */
     ret = sd_init(config->sdhc_dev, &data->card);
@@ -315,13 +315,14 @@ static int esp_sdio_write_fifo(const struct device *dev,
     }
 
     LOG_DBG("Available buffer length: %d", token_reg);
-    if(token_reg < data->cumulative_num_buffers_writtern) {
-        /* Counter wrapped on slave side */
-        buf_available = token_reg;
-        data->cumulative_num_buffers_writtern = 0;
-    } else {
-        buf_available = token_reg - data->cumulative_num_buffers_writtern;
-    }
+    // if(token_reg < data->cumulative_num_buffers_writtern) {
+    //     /* Counter wrapped on slave side */
+    //     buf_available = token_reg;
+    //     data->cumulative_num_buffers_writtern = 0;
+    // } else {
+    //     buf_available = token_reg - data->cumulative_num_buffers_writtern;
+    // }
+    buf_available = (uint16_t)(token_reg - data->cumulative_num_buffers_writtern) & 0xFFF;
 
     /*Check if sufficient buffers available */
     buffers_needed = (len + ESP_RX_BUFFER_SIZE - 1) / ESP_RX_BUFFER_SIZE;
@@ -338,13 +339,8 @@ static int esp_sdio_write_fifo(const struct device *dev,
         LOG_ERR("SDIO write failed: %d", ret);
         return ret;
     }
-    data->cumulative_num_buffers_writtern += buffers_needed;
+    data->cumulative_num_buffers_writtern = (data->cumulative_num_buffers_writtern + buffers_needed) & 0xFFF;
     LOG_DBG("Wrote %u bytes to slave", len);
-    // printk(">>> TX %d bytes: ", len);
-    // for (int i = 0; i < MIN(len, 40); i++) {
-    //     printk("%02x ", buf[i]);
-    // }
-    // printk("\n");
     return 0;
 }
 
@@ -382,7 +378,7 @@ static int esp_sdio_read_fifo(const struct device *dev,
     LOG_DBG("packet len: %d", pkt_len_accumulated);
 
     /* Calculate available data length */
-    available_len = pkt_len_accumulated - data->cumulative_read_len;
+    available_len = (pkt_len_accumulated - data->cumulative_read_len) & RX_BYTE_MASK;
     if(available_len == 0) {
 
         return -EAGAIN;  /* No data available */
@@ -400,16 +396,7 @@ static int esp_sdio_read_fifo(const struct device *dev,
         return ret;
     }
 
-    // for(int i = 0; i < len; i ++) {
-    //
-    //     printk("%d ", buf[i]);
-    // }
-    // printk("\n");
-    data->cumulative_read_len += len;
-    if(data->cumulative_read_len > pkt_len_accumulated) {
-
-        data->cumulative_read_len = 0; 
-    }
+    data->cumulative_read_len = (data->cumulative_read_len + len) & RX_BYTE_MASK;
     //read packet length again to check if there's already a new data
     uint32_t new_pkt_len;
     esp_get_packet_length(func1, &new_pkt_len);

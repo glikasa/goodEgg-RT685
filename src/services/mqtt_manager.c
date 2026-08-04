@@ -22,9 +22,9 @@ LOG_MODULE_REGISTER(mqtt_mgr, CONFIG_NETWORK_MANAGER_LOG_LEVEL);
 #define FDS_EVENT 1
 #define FDS_COUNT 2
 
-#define CONFIG_MQTT_BROKER_ADDRESS "54.36.178.49"
+#define CONFIG_MQTT_BROKER_ADDRESS  "102.37.8.6" //"54.36.178.49"
 
-#define CONFIG_MQTT_BROKER_PORT 1883
+#define CONFIG_MQTT_BROKER_PORT    8080 //1883
 
 #ifndef CONFIG_MQTT_CLIENT_ID
 #define CONFIG_MQTT_CLIENT_ID "goodEgg_client"
@@ -271,7 +271,7 @@ static void mqtt_evt_handler(struct mqtt_client *const client,
     SYS_SLIST_FOR_EACH_NODE_SAFE(&ctx->unacked_list, node, next) {
       struct mqtt_pub_msg *msg = CONTAINER_OF(node, struct mqtt_pub_msg, node);
 
-      if (msg->message_id == ack_id) {
+      if(msg->message_id == ack_id) {
         sys_slist_remove(&ctx->unacked_list, prev, node);
         k_mem_slab_free(&pub_msg_slab, (void *)msg);
         LOG_INF("Freed memory for msg ID %d", ack_id);
@@ -412,13 +412,17 @@ static void process_publish_queue(mqtt_context_t *ctx) {
       break;
     }
 
+    // k_mem_slab_free(&pub_msg_slab, (void *)msg);
+    LOG_INF("Message published: %d", msg->message_id);
     /* QoS 0: Free immediately. QoS 1: Append to unacked list */
-    if (msg->qos == MQTT_QOS_0_AT_MOST_ONCE) {
-      k_mem_slab_free(&pub_msg_slab, (void *)msg);
+    if(msg->qos == MQTT_QOS_0_AT_MOST_ONCE) {
+
+        k_mem_slab_free(&pub_msg_slab, (void *)msg);
     } else {
-      sys_slist_append(&ctx->unacked_list, &msg->node);
+
+        sys_slist_append(&ctx->unacked_list, &msg->node);
     }
-    LOG_INF("Message queued for publish: %d", msg->message_id);
+    //LOG_INF("Message queued for publish: %d", msg->message_id);
   }
   k_work_reschedule(&ctx->idle_work, K_SECONDS(CONFIG_MQTT_IDLE_TIMEOUT_SEC));
 }
@@ -433,7 +437,7 @@ static void state_idle(mqtt_context_t *ctx, mqtt_event_t evt, void *data) {
   case MQTT_EVT_CMD_PUBLISH:
 
     network_manager_acquire(NETWORK_CLIENT_MQTT);
-    if (!network_manager_is_online()) {
+    if(!network_manager_is_online()) {
 
       transition_to(ctx, state_waiting_network, "WAITING_NETWORK");
 
@@ -647,6 +651,7 @@ int mqtt_manager_publish(const char *topic, const uint8_t *payload, size_t len,
   memcpy(msg->payload, payload, len);
   msg->payload_len = len;
   msg->qos = qos;
+  msg->dup = false;
 
   if (k_msgq_put(&pub_msgq, &msg, K_NO_WAIT) != 0) {
 

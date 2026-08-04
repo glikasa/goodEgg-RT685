@@ -398,8 +398,8 @@ static void on_wifi_disconnected(void) {
 
     LOG_WRN("WiFi connection lost");
     ctx.active_transport = NETWORK_TYPE_NONE;
-    publish_event(NETWORK_EVENT_OFFLINE);
     fail_transport_and_pick_next(NETWORK_TYPE_WIFI, NETWORK_TYPE_LTE);
+    publish_event(NETWORK_EVENT_OFFLINE);
 }
 
 static void on_wifi_ip_lost(void) {
@@ -436,7 +436,6 @@ static void on_recovery_check_try_lte(void) {
     }
 
     LOG_INF("Attempting recovery to LTE (primary) in background");
-    publish_event(NETWORK_EVENT_RECOVERY_STARTED);
     k_timer_stop(&ctx.periodic_timer);
 
     int ret = lte_service_enable();
@@ -449,6 +448,7 @@ static void on_recovery_check_try_lte(void) {
     }
     k_timer_start(&ctx.connect_timer, K_SECONDS(240), K_NO_WAIT);
     set_state(NMGR_STATE_LTE_RECOVERY, "LTE_RECOVERY");
+    publish_event(NETWORK_EVENT_RECOVERY_STARTED);
 }
 
 static void on_wifi_recovery_success(void) {
@@ -456,8 +456,8 @@ static void on_wifi_recovery_success(void) {
     k_timer_stop(&ctx.connect_timer);
     lte_service_disable();
     ctx.active_transport = NETWORK_TYPE_WIFI;
-    publish_event(NETWORK_EVENT_TRANSPORT_CHANGED);
     set_state(NMGR_STATE_WIFI_ACTIVE, "WIFI_ACTIVE");
+    publish_event(NETWORK_EVENT_TRANSPORT_CHANGED);
 }
 
 static void on_wifi_recovery_gave_up(void) {
@@ -475,8 +475,8 @@ static void on_wifi_recovery_backup_lost(void) {
 
     LOG_WRN("LTE (backup) lost while recovering to WiFi - continuing WiFi attempt alone");
     ctx.active_transport = NETWORK_TYPE_NONE;
-    publish_event(NETWORK_EVENT_OFFLINE);
     set_state(NMGR_STATE_WIFI_CONNECTING, "WIFI_CONNECTING");
+    publish_event(NETWORK_EVENT_OFFLINE);
 }
 
 static void on_lte_registered(void) { LOG_INF("LTE registered, waiting for PDP context"); }
@@ -507,8 +507,8 @@ static void on_lte_disconnected(void) {
 
     LOG_WRN("LTE connection lost");
     ctx.active_transport = NETWORK_TYPE_NONE;
-    publish_event(NETWORK_EVENT_OFFLINE);
     fail_transport_and_pick_next(NETWORK_TYPE_LTE, NETWORK_TYPE_WIFI);
+    publish_event(NETWORK_EVENT_OFFLINE);
 }
 
 static void on_lte_policy_changed(void) {
@@ -516,8 +516,8 @@ static void on_lte_policy_changed(void) {
     if(!is_transport_allowed(NETWORK_TYPE_LTE)) {
 
         ctx.active_transport = NETWORK_TYPE_NONE;
-        publish_event(NETWORK_EVENT_OFFLINE);
         lte_service_disable();
+        publish_event(NETWORK_EVENT_OFFLINE);
         if(is_transport_allowed(NETWORK_TYPE_WIFI)) {
             begin_wifi_connect();
         } else {
@@ -535,9 +535,7 @@ static void on_recovery_check_try_wifi(void) {
         return;
     }
     LOG_INF("Attempting recovery to WiFi (primary) in background");
-    publish_event(NETWORK_EVENT_RECOVERY_STARTED);
     k_timer_stop(&ctx.periodic_timer);
-
     int ret = wifi_service_enable();
     if(ret < 0 && ret != -EALREADY) {
 
@@ -550,6 +548,7 @@ static void on_recovery_check_try_wifi(void) {
     k_timer_start(&ctx.connect_timer,
                  K_SECONDS(CONFIG_NETWORK_MANAGER_CONN_TIMEOUT_SEC), K_NO_WAIT);
     set_state(NMGR_STATE_WIFI_RECOVERY, "WIFI_RECOVERY");
+    publish_event(NETWORK_EVENT_RECOVERY_STARTED);
 }
 
 static void on_lte_recovery_success(void) {
@@ -557,8 +556,8 @@ static void on_lte_recovery_success(void) {
     k_timer_stop(&ctx.connect_timer);
     wifi_service_disable();
     ctx.active_transport = NETWORK_TYPE_LTE;
-    publish_event(NETWORK_EVENT_TRANSPORT_CHANGED);
     set_state(NMGR_STATE_LTE_ACTIVE, "LTE_ACTIVE");
+    publish_event(NETWORK_EVENT_TRANSPORT_CHANGED);
 }
 
 static void on_lte_recovery_gave_up(void) {
@@ -576,8 +575,8 @@ static void on_lte_recovery_backup_lost(void) {
 
     LOG_WRN("WiFi (backup) lost while recovering to LTE - continuing LTE attempt alone");
     ctx.active_transport = NETWORK_TYPE_NONE;
-    publish_event(NETWORK_EVENT_OFFLINE);
     set_state(NMGR_STATE_LTE_CONNECTING, "LTE_CONNECTING");
+    publish_event(NETWORK_EVENT_OFFLINE);
 }
 
 static void on_no_network_retry(void) {
@@ -593,8 +592,8 @@ static void on_stop_all(void) {
     wifi_service_disable();
     lte_service_disable();
     ctx.active_transport = NETWORK_TYPE_NONE;
-    publish_event(NETWORK_EVENT_OFFLINE);
     set_state(NMGR_STATE_OFF, "OFF");
+    publish_event(NETWORK_EVENT_OFFLINE);
 }
 
 /*===========================================================================*/

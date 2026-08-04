@@ -261,23 +261,18 @@ MODEM_CMD_DEFINE(on_cmd_atcmdinfo_rssi_csq)
     return 0;
 }
 
-int modem_get_rssi(int16_t *rssi)
-{
+int modem_get_rssi(int16_t *rssi){
+
     int ret;
     struct modem_cmd csq_cmd[] = {
         MODEM_CMD("+CSQ: ", on_cmd_atcmdinfo_rssi_csq, 2U, ","),
     };
-
-    if (!rssi) {
-        return -EINVAL;
-    }
 
     ret = modem_cmd_send_with_handler(csq_cmd, ARRAY_SIZE(csq_cmd),
                                        "AT+CSQ", MDM_CMD_TIMEOUT);
     if (ret < 0) {
         return ret;
     }
-
     *rssi = mdata.mdm_rssi;
     return 0;
 }
@@ -419,6 +414,7 @@ MODEM_CMD_DEFINE(on_cmd_unsol_power_down)
 MODEM_CMD_DEFINE(on_cmd_unsol_recv)
 {
     int connect_id = ATOI(argv[0], 0, "connect_id");
+    //LOG_INF("Unsolicited packet ready event: %d", connect_id);
     modem_socket_on_data_ready(connect_id);
     return 0;
 }

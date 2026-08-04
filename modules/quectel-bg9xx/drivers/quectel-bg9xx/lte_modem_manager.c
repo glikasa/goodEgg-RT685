@@ -145,7 +145,7 @@ static const modem_state_transition_t transitions[] = {
 
     /* POWERING_OFF state */
     { MODEM_STATE_POWERING_OFF,  IEVT_POWERED_DOWN, MODEM_STATE_OFF,           on_powered_off },
-    { MODEM_STATE_POWERING_OFF,  IEVT_TIMEOUT,      MODEM_STATE_OFF,           on_powered_off },  /* Force off */
+    { MODEM_STATE_POWERING_OFF,  IEVT_TIMEOUT,      MODEM_STATE_OFF,           on_powered_off }, 
 };
 
 #define TRANSITION_COUNT ARRAY_SIZE(transitions)

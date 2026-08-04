@@ -81,6 +81,11 @@ struct socket_read_data {
     char *recv_buf;
     size_t recv_buf_len;
     size_t recv_read_len;
+
+    /* For length query */
+    int total_receive_length;
+    int have_read_length;
+    int unread_length;
     struct sockaddr *recv_addr;
 };
 

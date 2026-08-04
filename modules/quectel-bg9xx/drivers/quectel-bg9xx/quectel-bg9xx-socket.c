@@ -145,9 +145,10 @@ static int on_cmd_sockread_common(int socket_fd,
   }
 
   socket_data_length = find_len(data->rx_buf->data);
-  if (socket_data_length <= 0) {
-    LOG_DBG("Length problem (%d)", socket_data_length);
-    return -EAGAIN;
+  if(socket_data_length <= 0) {
+
+      LOG_ERR("Length problem (%d)", socket_data_length);
+      return -EAGAIN;
   }
 
   bytes_to_skip = digits(socket_data_length) + 2 + 4;
@@ -191,9 +192,9 @@ static int on_cmd_sockread_common(int socket_fd,
     ret = -EINVAL;
   }
 
-exit:
-  (void)modem_socket_packet_size_update(&mdata.socket_config, sock,
-                                        -socket_data_length);
+  exit:
+//   (void)modem_socket_packet_size_update(&mdata.socket_config, sock,
+//                                         -socket_data_length);
   return ret;
 }
 
@@ -202,33 +203,60 @@ MODEM_CMD_DEFINE(on_cmd_sock_readdata) {
   return on_cmd_sockread_common(mdata.sock_fd, data, len);
 }
 
+/* Handler for: +QIRD: <total>,<have_read>,<unread> */
+MODEM_CMD_DEFINE(on_cmd_sock_read_length){
+
+    struct socket_read_data *sock_data;
+    struct modem_socket *sock;
+
+    sock = modem_socket_from_fd(&mdata.socket_config, mdata.sock_fd);
+    if(!sock || !sock->data) {
+
+        LOG_ERR("Socket not found");
+        return -EINVAL;
+    }
+
+    sock_data = (struct socket_read_data *)sock->data;
+
+    /* Parse: +QIRD: <total>,<have_read>,<unread> */
+    sock_data->total_receive_length = ATOI(argv[0], 0, "total_receive_length");
+    sock_data->have_read_length = ATOI(argv[1], 0, "have_read_length");
+    sock_data->unread_length = ATOI(argv[2], 0, "unread_length");
+
+    LOG_INF("QIRD length query: total=%d, read=%d, unread=%d",
+            sock_data->total_receive_length,
+            sock_data->have_read_length,
+            sock_data->unread_length);
+
+    return 0;
+}
+
 /*===========================================================================*/
 /* Socket URC Handlers (called from core)                                    */
 /*===========================================================================*/
 
 void modem_socket_on_data_ready(int connect_id) {
-  struct modem_socket *sock;
 
+  struct modem_socket *sock;
   sock = modem_socket_from_id(&mdata.socket_config, connect_id);
-  if (!sock) {
+  if(!sock) {
+
     LOG_ERR("Socket not found for connectID: %d", connect_id);
     return;
   }
 
-  LOG_DBG("Data ready on socket %d (fd=%d)", connect_id, sock->sock_fd);
-
+  LOG_INF("Data ready on socket %d (fd=%d)", connect_id, sock->sock_fd);
   modem_socket_packet_size_update(&mdata.socket_config, sock, 1);
   modem_socket_data_ready(&mdata.socket_config, sock);
 }
 
 void modem_socket_on_closed(int connect_id) {
+
   struct modem_socket *sock;
-
   sock = modem_socket_from_id(&mdata.socket_config, connect_id);
-  if (!sock) {
-    return;
+  if(!sock) {
+      return;
   }
-
   LOG_INF("Socket %d closed by remote", connect_id);
   sock->is_connected = false;
 }
@@ -245,9 +273,8 @@ static ssize_t send_socket_data(struct modem_socket *sock,
   int ret;
   char send_buf[sizeof("AT+QISEND=##,####")] = {0};
   char ctrlz = 0x1A;
-
-  if (buf_len > MDM_MAX_DATA_LENGTH) {
-    buf_len = MDM_MAX_DATA_LENGTH;
+  if(buf_len > MDM_MAX_DATA_LENGTH) {
+      buf_len = MDM_MAX_DATA_LENGTH;
   }
 
   mdata.sock_written = buf_len;
@@ -449,67 +476,194 @@ static ssize_t offload_sendto(void *obj, const void *buf, size_t len, int flags,
   return ret;
 }
 
-static ssize_t offload_recvfrom(void *obj, void *buf, size_t len, int flags,
-                                struct sockaddr *from, socklen_t *fromlen) {
-  struct modem_socket *sock = (struct modem_socket *)obj;
-  char sendbuf[sizeof("AT+QIRD=##,####")] = {0};
-  int ret;
-  struct socket_read_data sock_data;
 
-  struct modem_cmd data_cmd[] = {
-      MODEM_CMD("+QIRD: ", on_cmd_sock_readdata, 0U, ""),
-  };
+static ssize_t offload_recvfrom(void *obj, void *buf, size_t len,
+                                int flags, struct sockaddr *from,
+                                socklen_t *fromlen)
+{
+    struct modem_socket *sock = (struct modem_socket *)obj;
+    char sendbuf[sizeof("AT+QIRD=##,####")] = {0};
+    int ret;
+    struct socket_read_data sock_data;
+    size_t bytes_to_read;
 
-  if (!buf || len == 0) {
-    errno = EINVAL;
-    return -1;
-  }
+    /* Command for length query: +QIRD: <total>,<have_read>,<unread> */
+    struct modem_cmd length_cmd[] = {
+        MODEM_CMD("+QIRD: ", on_cmd_sock_read_length, 3U, ","),
+    };
 
-  if (flags & ZSOCK_MSG_PEEK) {
-    errno = ENOTSUP;
-    return -1;
-  }
+    /* Command for data read: +QIRD: <len><CR><LF><data> */
+    struct modem_cmd data_cmd[] = {
+        MODEM_CMD("+QIRD: ", on_cmd_sock_readdata, 0U, ""),
+    };
 
-  /* Wait for data if blocking */
-  if (!(flags & ZSOCK_MSG_DONTWAIT)) {
-    if (sock->packet_sizes[0] == 0) {
-      modem_socket_wait_data(&mdata.socket_config, sock);
+    if (!buf || len == 0) {
+        errno = EINVAL;
+        return -1;
     }
-  }
 
-  /* Build read command */
-  snprintk(sendbuf, sizeof(sendbuf), "AT+QIRD=%d,%zd", sock->id, len);
+    if (flags & ZSOCK_MSG_PEEK) {
+        errno = ENOTSUP;
+        return -1;
+    }
 
-  /* Setup receive buffer */
-  memset(&sock_data, 0, sizeof(sock_data));
-  sock_data.recv_buf = buf;
-  sock_data.recv_buf_len = len;
-  sock_data.recv_addr = from;
-  sock->data = &sock_data;
-  mdata.sock_fd = sock->sock_fd;
+    /* Wait for data if blocking mode and no data pending */
+    if (!(flags & ZSOCK_MSG_DONTWAIT)) {
+        if (sock->packet_sizes[0] == 0) {
+            modem_socket_wait_data(&mdata.socket_config, sock);
+        }
+    }
 
-  /* Send read command */
-  ret = modem_cmd_send_with_handler(data_cmd, ARRAY_SIZE(data_cmd), sendbuf,
-                                    MDM_CMD_TIMEOUT);
-  if (ret < 0) {
-    errno = -ret;
-    ret = -1;
-    goto exit;
-  }
+    /* Initialize sock_data */
+    memset(&sock_data, 0, sizeof(sock_data));
+    sock_data.recv_buf = buf;
+    sock_data.recv_buf_len = len;
+    sock_data.recv_addr = from;
+    sock->data = &sock_data;
+    mdata.sock_fd = sock->sock_fd;
 
-  /* Copy source address if requested */
-  if (from && fromlen) {
-    *fromlen = sizeof(sock->dst);
-    memcpy(from, &sock->dst, *fromlen);
-  }
+    /*
+     * Query available data length
+     * Send: AT+QIRD=<id>,0
+     * Response: +QIRD: <total>,<have_read>,<unread>
+     */
+    snprintk(sendbuf, sizeof(sendbuf), "AT+QIRD=%d,0", sock->id);
 
-  errno = 0;
-  ret = sock_data.recv_read_len;
+    ret = modem_cmd_send_with_handler(length_cmd, ARRAY_SIZE(length_cmd),
+                                      sendbuf, MDM_CMD_TIMEOUT);
+    if(ret < 0) {
+
+        LOG_ERR("Length query failed: %d", ret);
+        errno = -ret;
+        ret = -1;
+        goto exit;
+    }
+
+    /* Check if any data available */
+    if(sock_data.unread_length == 0) {
+
+        LOG_DBG("No data available");
+        
+        /* Clear tracking - modem confirmed empty */
+        modem_socket_packet_size_update(&mdata.socket_config, sock, 0);
+        if (flags & ZSOCK_MSG_DONTWAIT) {
+            errno = EAGAIN;
+            ret = -1;
+            goto exit;
+        }
+        
+        /* Blocking mode - wait for more data and retry */
+        modem_socket_wait_data(&mdata.socket_config, sock);
+        /* Recursive call - could also use a loop */
+        sock->data = NULL;
+        return offload_recvfrom(obj, buf, len, flags, from, fromlen);
+    }
+
+    /*
+     *Read actual data
+     * Read min(unread_length, user_buffer_len) bytes
+     */
+    bytes_to_read = MIN(sock_data.unread_length, len);
+    snprintk(sendbuf, sizeof(sendbuf), "AT+QIRD=%d,%zd", sock->id, bytes_to_read);
+
+    ret = modem_cmd_send_with_handler(data_cmd, ARRAY_SIZE(data_cmd),
+                                      sendbuf, MDM_CMD_TIMEOUT);
+    if(ret < 0) {
+
+        LOG_ERR("Data read failed: %d", ret);
+        errno = -ret;
+        ret = -1;
+        goto exit;
+    }
+
+    /*
+     * Update tracking based on remaining data
+     */
+    size_t remaining = sock_data.unread_length - sock_data.recv_read_len;
+    if(remaining > 0) {
+
+        /* More data remains - keep signal raised */
+        LOG_INF("More data remains: %zu bytes",  remaining);
+        modem_socket_packet_size_update(&mdata.socket_config, sock, 1);
+    } else {
+        /* All data read - clear signal */
+        LOG_INF("All data consumed");
+        modem_socket_packet_size_update(&mdata.socket_config, sock, 0);
+    }
+
+    /* Copy source address if requested (for UDP) */
+    if(from && fromlen) {
+        *fromlen = sizeof(sock->dst);
+        memcpy(from, &sock->dst, *fromlen);
+    }
+    errno = 0;
+    ret = sock_data.recv_read_len;
 
 exit:
-  sock->data = NULL;
-  return ret;
+    sock->data = NULL;
+    return ret;
 }
+// static ssize_t offload_recvfrom(void *obj, void *buf, size_t len, int flags,
+//                                 struct sockaddr *from, socklen_t *fromlen) {
+//   struct modem_socket *sock = (struct modem_socket *)obj;
+//   char sendbuf[sizeof("AT+QIRD=##,####")] = {0};
+//   int ret;
+//   struct socket_read_data sock_data;
+//
+//   struct modem_cmd data_cmd[] = {
+//       MODEM_CMD("+QIRD: ", on_cmd_sock_readdata, 0U, ""),
+//   };
+//
+//   if (!buf || len == 0) {
+//     errno = EINVAL;
+//     return -1;
+//   }
+//
+//   if (flags & ZSOCK_MSG_PEEK) {
+//     errno = ENOTSUP;
+//     return -1;
+//   }
+//
+//   /* Wait for data if blocking */
+//   if (!(flags & ZSOCK_MSG_DONTWAIT)) {
+//     if (sock->packet_sizes[0] == 0) {
+//       modem_socket_wait_data(&mdata.socket_config, sock);
+//     }
+//   }
+//
+//   /* Build read command */
+//   snprintk(sendbuf, sizeof(sendbuf), "AT+QIRD=%d,%zd", sock->id, len);
+//
+//   /* Setup receive buffer */
+//   memset(&sock_data, 0, sizeof(sock_data));
+//   sock_data.recv_buf = buf;
+//   sock_data.recv_buf_len = len;
+//   sock_data.recv_addr = from;
+//   sock->data = &sock_data;
+//   mdata.sock_fd = sock->sock_fd;
+//
+//   /* Send read command */
+//   ret = modem_cmd_send_with_handler(
+//         data_cmd, ARRAY_SIZE(data_cmd), 
+//         sendbuf, MDM_CMD_TIMEOUT);
+//
+//   if(ret < 0) {
+//     errno = -ret;
+//     ret = -1;
+//     goto exit;
+//   }
+//
+//   /* Copy source address if requested */
+//   if (from && fromlen) {
+//     *fromlen = sizeof(sock->dst);
+//     memcpy(from, &sock->dst, *fromlen);
+//   }
+//   errno = 0;
+//   ret = sock_data.recv_read_len;
+// exit:
+//   sock->data = NULL;
+//   return ret;
+// }
 
 static ssize_t offload_read(void *obj, void *buffer, size_t count) {
   return offload_recvfrom(obj, buffer, count, 0, NULL, 0);
@@ -520,6 +674,7 @@ static ssize_t offload_write(void *obj, const void *buffer, size_t count) {
 }
 
 static int offload_close(void *obj) {
+
   struct modem_socket *sock = (struct modem_socket *)obj;
 
   if (!modem_socket_is_allocated(&mdata.socket_config, sock)) {
@@ -528,7 +683,7 @@ static int offload_close(void *obj) {
 
   LOG_DBG("Closing socket %d", sock->sock_fd);
 
-  if (sock->is_connected) {
+  if(sock->is_connected) {
     socket_close(sock);
   }
 
@@ -565,21 +720,23 @@ static int offload_ioctl(void *obj, unsigned int request, va_list args) {
 }
 
 static ssize_t offload_sendmsg(void *obj, const struct msghdr *msg, int flags) {
+
   ssize_t sent = 0;
   int rc;
-
   for (int i = 0; i < msg->msg_iovlen; i++) {
+
     const char *buf = msg->msg_iov[i].iov_base;
     size_t len = msg->msg_iov[i].iov_len;
-
     while (len > 0) {
-      rc =
-          offload_sendto(obj, buf, len, flags, msg->msg_name, msg->msg_namelen);
-      if (rc < 0) {
-        if (rc == -EAGAIN) {
-          k_sleep(K_MSEC(100));
+
+      rc = offload_sendto(obj, buf, len, flags, msg->msg_name, msg->msg_namelen);
+      if(rc < 0) {
+
+        if(rc == -EAGAIN) {
+
+            k_sleep(K_MSEC(100));
         } else {
-          return rc;
+            return rc;
         }
       } else {
         sent += rc;
@@ -651,6 +808,7 @@ static const struct socket_op_vtable offload_socket_fd_op_vtable = {
 /*===========================================================================*/
 
 static bool offload_is_supported(int family, int type, int proto) {
+
   if (family != AF_INET && family != AF_INET6) {
     return false;
   }
