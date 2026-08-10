@@ -4,7 +4,6 @@
 
 #include <zephyr/kernel.h>
 #include <time.h>
-#include "time_events.h"
 
 /** Time manager configuration */
 struct time_manager_config {
@@ -12,8 +11,6 @@ struct time_manager_config {
     uint32_t sntp_interval_sec;
 
     uint32_t retry_interval_sec;
-
-    uint32_t lte_timeout_sec;
 
     const char *sntp_server;
 
@@ -26,8 +23,6 @@ struct time_manager_config {
 
 /** Time manager status */
 struct time_manager_status {
-
-    enum time_sync_source current_source;
 
     bool is_synced;
 
@@ -42,9 +37,16 @@ struct time_manager_status {
     const char *current_state_name;
 };
 
-int time_manager_init(const struct time_manager_config *config);
-int time_manager_get_status(struct time_manager_status *status);
-int time_manager_trigger_sync(enum time_sync_source source);
+/**
+ * @brief Callback invoked with the current time whenever the clock is
+ *        (re)synchronized.
+ */
+typedef void (*time_sync_callback_t)(int64_t timestamp_ms);
+
+int time_manager_register_callback(time_sync_callback_t callback);
+//int time_manager_get_status(struct time_manager_status *status);
+int time_manager_trigger_sync(void);
 int time_manager_get_time(int64_t *timestamp_ms);
+bool time_manager_time_is_valid();
 
 #endif
