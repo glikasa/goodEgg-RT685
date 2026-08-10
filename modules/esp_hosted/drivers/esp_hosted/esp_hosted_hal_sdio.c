@@ -315,13 +315,6 @@ static int esp_sdio_write_fifo(const struct device *dev,
     }
 
     LOG_DBG("Available buffer length: %d", token_reg);
-    // if(token_reg < data->cumulative_num_buffers_writtern) {
-    //     /* Counter wrapped on slave side */
-    //     buf_available = token_reg;
-    //     data->cumulative_num_buffers_writtern = 0;
-    // } else {
-    //     buf_available = token_reg - data->cumulative_num_buffers_writtern;
-    // }
     buf_available = (uint16_t)(token_reg - data->cumulative_num_buffers_writtern) & 0xFFF;
 
     /*Check if sufficient buffers available */
@@ -344,74 +337,172 @@ static int esp_sdio_write_fifo(const struct device *dev,
     return 0;
 }
 
+
 /**
  * Read data from ESP32 slave (Sending FIFO from slave's perspective)
+ * 
+ * Per ESP documentation "Sending FIFO" protocol:
+ * 1. Wait for interrupt / poll INT_ST for new packets
+ * 2. Read PKT_LEN register
+ * 3. Calculate available = PKT_LEN - cumulative_read_len
+ * 4. Read from FIFO (address = 0x1F800 - requested_length)
+ * 5. Update cumulative_read_len
  */
 static int esp_sdio_read_fifo(const struct device *dev, 
                                uint8_t *buf, 
-                               size_t len) {
+                               size_t len)
+{
     esp_hosted_data_t *data = dev->data;
     struct sdio_func *func1 = &data->sdio_func1;
-    uint32_t pkt_len_accumulated;
+    uint32_t pkt_len;
     uint32_t available_len;
+    uint32_t remaining;
+    uint32_t status_reg;
+    uint32_t fifo_addr;
     int ret;
 
-    uint32_t status_reg;
+    /*Check interrupt status */
     ret = esp_get_interrupt_status(func1, &status_reg);
-
     if(ret) {
 
-        LOG_ERR("Failed read Status register: %d", ret);
+        LOG_ERR("Failed to read Status register: %d", ret);
         return ret;
     }
-    if(!(status_reg & SDIO_INT_NEW_PACKET)) {
 
+    if(!(status_reg & SDIO_INT_NEW_PACKET)) {
         return -EAGAIN;
     }
-    /* Read PKT_LEN register */
-    ret = esp_get_packet_length(func1, &pkt_len_accumulated);
-    if(ret) {
 
+    /*Read PKT_LEN register */
+    ret = esp_get_packet_length(func1, &pkt_len);
+    if (ret) {
+        LOG_ERR("Failed to read PKT_LEN: %d", ret);
         return ret;
     }
 
-    LOG_DBG("packet len: %d", pkt_len_accumulated);
+    /*Calculate available data length */
+    available_len = (pkt_len - data->cumulative_read_len) & RX_BYTE_MASK;
+    LOG_DBG("PKT_LEN: %u, cumulative_read: %u, available: %u", 
+            pkt_len, data->cumulative_read_len, available_len);
 
-    /* Calculate available data length */
-    available_len = (pkt_len_accumulated - data->cumulative_read_len) & RX_BYTE_MASK;
     if(available_len == 0) {
-
-        return -EAGAIN;  /* No data available */
+        return -EAGAIN;
     }
-    if(available_len < len) {
-
-        //LOG_WRN("Requested %u bytes, only %u available", len, available_len);
+    /* Limit read to available data */
+    if(len > available_len) {
         len = available_len;
     }
-    uint32_t fifo_addr = ESP_SDIO_REG_FIFO - len;
-    ret = sdio_read_addr(func1, fifo_addr, buf, len);
-    if(ret) {
 
+    /* Read from FIFO 
+     * Per doc: "requested length = 0x1F800 - address"
+     * So: address = 0x1F800 - requested_length
+     */
+    fifo_addr = ESP_SDIO_REG_FIFO - len;
+    ret = sdio_read_addr(func1, fifo_addr, buf, len);
+    if (ret) {
         LOG_ERR("SDIO read failed: %d", ret);
         return ret;
     }
 
+    /* Update cumulative read length */
     data->cumulative_read_len = (data->cumulative_read_len + len) & RX_BYTE_MASK;
-    //read packet length again to check if there's already a new data
-    uint32_t new_pkt_len;
-    esp_get_packet_length(func1, &new_pkt_len);
-    if(new_pkt_len == pkt_len_accumulated) {
 
-        /* Clear interrupt packet fully consumed */
-        if(esp_write_slave_intr_clear_reg(func1, status_reg)) {
+    /* 
+     * Clear interrupt ONLY if all data has been consumed.
+     * Re-read PKT_LEN to check for new data that may have arrived.
+     */
+    ret = esp_get_packet_length(func1, &pkt_len);
+    if(ret) {
+        LOG_WRN("Failed to re-read PKT_LEN: %d", ret);
+        /* Assume we should clear since we can't determine state */
+        remaining = 0;
+    } else {
+        remaining = (pkt_len - data->cumulative_read_len) & RX_BYTE_MASK;
+    }
+    if(remaining == 0) {
 
-            LOG_ERR("Failed clear Status register: %d", ret);
+        /* All data consumed - safe to clear interrupt */
+        ret = esp_write_slave_intr_clear_reg(func1, status_reg);
+        if(ret) {
+
+            LOG_ERR("Failed to clear Status register: %d", ret);
             return -EIO;
         }
-        LOG_DBG("Interupt Status register cleared");
+        LOG_DBG("Interrupt cleared - all data consumed");
+    } else {
+
+        LOG_DBG("Interrupt NOT cleared - %u bytes still available", remaining);
     }
-    return len;
+    return (int)len;
 }
+/**
+ * Read data from ESP32 slave (Sending FIFO from slave's perspective)
+ */
+// static int esp_sdio_read_fifo(const struct device *dev, 
+//                                uint8_t *buf, 
+//                                size_t len) {
+//     esp_hosted_data_t *data = dev->data;
+//     struct sdio_func *func1 = &data->sdio_func1;
+//     uint32_t pkt_len_accumulated;
+//     uint32_t available_len;
+//     int ret;
+//
+//     uint32_t status_reg;
+//     ret = esp_get_interrupt_status(func1, &status_reg);
+//
+//     if(ret) {
+//
+//         LOG_ERR("Failed to read Status register: %d", ret);
+//         return ret;
+//     }
+//     if(!(status_reg & SDIO_INT_NEW_PACKET)) {
+//
+//         return -EAGAIN;
+//     }
+//     /* Read PKT_LEN register */
+//     ret = esp_get_packet_length(func1, &pkt_len_accumulated);
+//     if(ret) {
+//
+//         return ret;
+//     }
+//
+//     LOG_DBG("packet len: %d", pkt_len_accumulated);
+//
+//     /* Calculate available data length */
+//     available_len = (pkt_len_accumulated - data->cumulative_read_len) & RX_BYTE_MASK;
+//     if(available_len == 0) {
+//
+//         return -EAGAIN;  /* No data available */
+//     }
+//     if(available_len < len) {
+//
+//         //LOG_WRN("Requested %u bytes, only %u available", len, available_len);
+//         len = available_len;
+//     }
+//     uint32_t fifo_addr = ESP_SDIO_REG_FIFO - len;
+//     ret = sdio_read_addr(func1, fifo_addr, buf, len);
+//     if(ret) {
+//
+//         LOG_ERR("SDIO read failed: %d", ret);
+//         return ret;
+//     }
+//
+//     data->cumulative_read_len = (data->cumulative_read_len + len) & RX_BYTE_MASK;
+//     //read packet length again to check if there's already a new data
+//     uint32_t new_pkt_len;
+//     esp_get_packet_length(func1, &new_pkt_len);
+//     if(new_pkt_len == pkt_len_accumulated) {
+//
+//         /* Clear interrupt packet fully consumed */
+//         if(esp_write_slave_intr_clear_reg(func1, status_reg)) {
+//
+//             LOG_ERR("Failed clear Status register: %d", ret);
+//             return -EIO;
+//         }
+//         LOG_DBG("Interupt Status register cleared");
+//     }
+//     return len;
+// }
 
 /**
  * Combined transfer function (maintains your signature)

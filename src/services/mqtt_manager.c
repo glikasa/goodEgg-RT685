@@ -422,7 +422,6 @@ static void process_publish_queue(mqtt_context_t *ctx) {
 
         sys_slist_append(&ctx->unacked_list, &msg->node);
     }
-    //LOG_INF("Message queued for publish: %d", msg->message_id);
   }
   k_work_reschedule(&ctx->idle_work, K_SECONDS(CONFIG_MQTT_IDLE_TIMEOUT_SEC));
 }
