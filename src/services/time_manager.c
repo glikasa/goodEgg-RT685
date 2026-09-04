@@ -16,7 +16,7 @@
 LOG_MODULE_REGISTER(time_manager, CONFIG_TIME_MANAGER_LOG_LEVEL);
 
 #define TIME_MANAGER_THREAD_PRIORITY  5
-#define TIME_MANAGER_STACK_SIZE       4096
+#define TIME_MANAGER_STACK_SIZE       8192
 #define STATE_TRANSITION_DELAY_MS     100
 
 /* network_manager publishes NETWORK_EVENT_ONLINE/OFFLINE on this channel;
@@ -194,7 +194,6 @@ static void execute_state_machine(time_mgr_context_t *ctx) {
 static void time_manager_setup(time_mgr_context_t *ctx) {
 
     memcpy(&ctx->config, &default_config, sizeof(ctx->config));
-
     k_sem_init(&ctx->sync_trigger_sem, 0, 1);
 
     // No Zephyr driver in this tree implements the RT685's "nxp,lpc-rtc"
@@ -203,7 +202,6 @@ static void time_manager_setup(time_mgr_context_t *ctx) {
     // device object is ever instantiated for that node). Hardcode NULL
     // until a real driver backs this peripheral.
     ctx->rtc_dev = NULL;
-
     ctx->status.is_synced = false;
     ctx->status.current_state_name = "NONE";
 }
@@ -403,10 +401,10 @@ static int sync_from_rtc_backup(time_mgr_context_t *ctx) {
     time_t timestamp;
     int ret;
 
-    if (!ctx->rtc_dev) {
+    if(!ctx->rtc_dev) {
+
         return -ENODEV;
     }
-
     ret = rtc_get_time(ctx->rtc_dev, &rtc_tm);
     if(ret < 0) {
         return ret;

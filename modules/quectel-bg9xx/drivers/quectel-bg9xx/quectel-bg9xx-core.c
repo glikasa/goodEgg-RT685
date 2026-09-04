@@ -124,6 +124,11 @@ bool modem_is_sim_ready(void){
     return mdata.sim_ready;
 }
 
+const char *modem_get_operator(void){
+
+    return mdata.mdm_operator;
+}
+
 /*===========================================================================*/
 /* Public API: Status Queries (quectel-bg9x-api.h)                          */
 /*===========================================================================*/
@@ -144,6 +149,19 @@ int modem_get_ip_address(char *ip_buf, size_t ip_buf_len){
 struct net_if *modem_get_iface(void){
 
     return modem_socket_get_iface();
+}
+
+int modem_get_operator_name(char *name_buf, size_t name_buf_len){
+
+    if (!name_buf || name_buf_len == 0) {
+        return -EINVAL;
+    }
+    if (mdata.mdm_operator[0] == '\0') {
+        return -ENOTCONN;
+    }
+    strncpy(name_buf, modem_get_operator(), name_buf_len - 1);
+    name_buf[name_buf_len - 1] = '\0';
+    return 0;
 }
 
 /*===========================================================================*/
@@ -277,6 +295,35 @@ int modem_get_rssi(int16_t *rssi){
     return 0;
 }
 
+/**
+ * @brief Synchronously set the roaming service configuration.
+ *
+ * @param mode 1 (Disable), 2 (Enable), or 255 (Auto).
+ * @param effect 0 (Take effect after reboot) or 1 (Take effect immediately).
+ * @return 0 on success, negative errno code on failure.
+ */
+static int quectel_bgxx_set_roamservice(int mode, int effect){
+
+    char cmd[64];
+    int ret;
+    /* Format the command using snprintk (standard in Zephyr drivers) */
+    snprintk(cmd, sizeof(cmd), "AT+QCFG=\"roamservice\",%d,%d", mode, effect);
+
+    ret = modem_cmd_send_sync(cmd, MDM_CMD_TIMEOUT);
+    if(ret < 0) {
+
+        LOG_ERR("Failed to set roaming service: %d", ret);
+        return ret;
+    }
+
+    return 0;
+}
+
+int quectel_bgxx_enable_roaming_service() {
+
+    return quectel_bgxx_set_roamservice(2, 1);
+}
+
 /*===========================================================================*/
 /* PDP Context Handlers                                                      */
 /*===========================================================================*/
@@ -333,6 +380,85 @@ MODEM_CMD_DEFINE(on_cmd_qiact_response)
 }
 
 /*===========================================================================*/
+/* Operator Selection Handler                                                */
+/*===========================================================================*/
+
+/* Handler: +COPS: <mode>[,<format>[,<oper>][,<Act>]] */
+MODEM_CMD_DEFINE(on_cmd_cops_response)
+{
+    if (argc >= 3) {
+        char *oper = (char *)argv[2];
+        size_t oper_len = strlen(oper);
+
+        /* Strip surrounding quotes from the alphanumeric <oper> field */
+        if (oper_len >= 2 && oper[0] == '"' && oper[oper_len - 1] == '"') {
+            oper++;
+            oper_len -= 2;
+        }
+        if (oper_len >= sizeof(mdata.mdm_operator)) {
+            oper_len = sizeof(mdata.mdm_operator) - 1;
+        }
+        memcpy(mdata.mdm_operator, oper, oper_len);
+        mdata.mdm_operator[oper_len] = '\0';
+    } else {
+        /* <oper> omitted (e.g. mode=0 with no operator selected yet) */
+        mdata.mdm_operator[0] = '\0';
+    }
+
+    LOG_INF("Operator: %s", mdata.mdm_operator[0] ? mdata.mdm_operator : "unknown");
+    return 0;
+}
+
+/*===========================================================================*/
+/* Extended Error Report (AT+CEER) Handler & API                             */
+/*===========================================================================*/
+
+/* Handler: +CEER: <report> */
+MODEM_CMD_DEFINE(on_cmd_ceer)
+{
+    char buf[128];
+    size_t out_len = net_buf_linearize(buf, sizeof(buf) - 1, data->rx_buf, 0, len);
+    buf[out_len] = '\0';
+
+    char *p = buf;
+
+    /* Trim leading whitespace */
+    while (*p == ' ') {
+        p++;
+    }
+    /* Strip surrounding quotes if present */
+    size_t p_len = strlen(p);
+    if (p_len >= 2 && p[0] == '"' && p[p_len - 1] == '"') {
+        p++;
+        p[p_len - 2] = '\0';
+    }
+    LOG_INF("CEER Report: %s", buf);
+    return 0;
+}
+
+/**
+ * @brief Synchronously query the extended error report from the modem.
+ *
+ * @param ceer_buf Pointer to destination buffer to store the error text.
+ * @param ceer_buf_len Capacity of the destination buffer.
+ * @return 0 on success, negative errno code on failure.
+ */
+int modem_get_ceer(){
+
+    int ret;
+    struct modem_cmd ceer_cmd[] = {
+        MODEM_CMD("+CEER: ", on_cmd_ceer, 0U, ""),
+    };
+    ret = modem_cmd_send_with_handler(ceer_cmd, ARRAY_SIZE(ceer_cmd),
+                                      "AT+CEER", MDM_CMD_TIMEOUT);
+    if(ret < 0) {
+        return ret;
+    }
+    return 0;
+}
+
+
+/*===========================================================================*/
 /* Command Sequences (state machine drives these; tables stay local since   */
 /* MODEM_CMD_DEFINE handlers are always static)                              */
 /*===========================================================================*/
@@ -367,10 +493,17 @@ int modem_run_setup_cmds(void)
         LOG_ERR("SIM not ready");
         return -ENODEV;
     }
-    snprintk(apn_cmd, sizeof(apn_cmd),
-             "AT+QICSGP=1,1,\"%s\",\"%s\",\"%s\",1",
-             MDM_APN, MDM_USERNAME, MDM_PASSWORD);
+    if(quectel_bgxx_enable_roaming_service() < 0) {
 
+        LOG_WRN("Could not enable roaming service");
+    } else {
+
+        LOG_INF("Roaming service enabled");
+    }
+    snprintk(apn_cmd, sizeof(apn_cmd),
+             "AT+QICSGP=1,1,\"%s\",\"%s\",\"%s\",3",
+             MDM_APN, MDM_USERNAME, MDM_PASSWORD);
+    LOG_INF("Sending APN configuration: %s", apn_cmd);
     ret = modem_cmd_send_sync(apn_cmd, MDM_CMD_TIMEOUT);
     if(ret < 0) {
 
@@ -388,6 +521,16 @@ int modem_query_pdp_context(void){
 
     return modem_cmd_send_with_handler(qiact_cmd, ARRAY_SIZE(qiact_cmd),
                                         "AT+QIACT?", MDM_CMD_TIMEOUT);
+}
+
+int modem_query_operator(void){
+
+    struct modem_cmd cops_cmd[] = {
+        MODEM_CMD_ARGS_MAX("+COPS: ", on_cmd_cops_response, 1U, 4U, ","),
+    };
+
+    return modem_cmd_send_with_handler(cops_cmd, ARRAY_SIZE(cops_cmd),
+                                        "AT+COPS?", MDM_CMD_TIMEOUT);
 }
 
 /*===========================================================================*/

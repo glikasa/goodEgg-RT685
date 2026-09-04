@@ -272,6 +272,7 @@ static void on_rdy(modem_ctx_t *c) {
     LOG_INF("Modem ready, running setup...");
     k_timer_stop(&c->timer);
     //k_timer_start(&c->timer, MDM_SETUP_TIMEOUT, K_NO_WAIT);
+    k_msleep(5000);
     int ret = modem_run_setup_cmds();
     if(ret < 0) {
 
@@ -309,8 +310,22 @@ static void on_registered(modem_ctx_t *c) {
 
     LOG_INF("Registered on network");
     k_timer_stop(&c->timer);
-    dispatch_event(MODEM_EVT_REGISTERED);
 
+    // int ret = quectel_bgxx_enable_roaming_service();
+    // if(ret < 0) {
+    //
+    //     LOG_WRN("Failed to enable roaming service: %d", ret);
+    // } else {
+    //
+    //     LOG_INF("Roaming service enabled");
+    // }
+    // /* Query operator before PDP activation so it's available once REGISTERED fires */
+    // int ret = modem_query_operator();
+    // if(ret < 0) {
+    //     LOG_WRN("Operator query failed: %d", ret);
+    // }
+    dispatch_event(MODEM_EVT_REGISTERED);
+    k_msleep(10000);
     /* Auto-connect if requested */
     if(c->pdp_requested) {
 
@@ -349,6 +364,11 @@ static void on_pdp_request(modem_ctx_t *c) {
     while (ret == -EIO && retry_count < MDM_PDP_ACT_RETRY_COUNT) {
 
         LOG_WRN("PDP activation failed, retry %d", retry_count + 1);
+        
+        if(modem_get_ceer() < 0) {
+
+            LOG_WRN("CEER command failed");
+        }
         // Deactivate first
         modem_cmd_send_sync("AT+QIDEACT=1", MDM_CMD_TIMEOUT);
         k_sleep(K_SECONDS(1));

@@ -138,6 +138,14 @@ int modem_get_ip_address(char *ip_buf, size_t ip_buf_len);
 struct net_if *modem_get_iface(void);
 
 /**
+ * @brief Get the network operator the modem is currently registered to
+ * @param[out] name_buf Buffer to store operator name string
+ * @param[in] name_buf_len Buffer length
+ * @return 0 on success, -ENOTCONN if no operator known yet
+ */
+int modem_get_operator_name(char *name_buf, size_t name_buf_len);
+
+/**
  * @brief Register event callback
  * @param callback Callback function
  * @return 0 on success

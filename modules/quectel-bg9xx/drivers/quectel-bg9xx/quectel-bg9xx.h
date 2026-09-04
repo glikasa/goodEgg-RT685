@@ -53,6 +53,7 @@
 #define MDM_IMSI_LENGTH			  16
 #define MDM_ICCID_LENGTH		  32
 #define MDM_APN_LENGTH			  32
+#define MDM_OPERATOR_LENGTH		  32
 #define RSSI_TIMEOUT_SECS		  30
 
 #define MDM_UNSOL_RDY			CONFIG_MODEM_QUECTEL_BG9X_UNSOL_RDY
@@ -116,6 +117,7 @@ struct modem_data {
     /* Network status */
     modem_reg_status_t registration;
     int16_t mdm_rssi;
+    char mdm_operator[MDM_OPERATOR_LENGTH];
 
     /* PDP context */
     bool pdp_active;
@@ -187,6 +189,7 @@ bool modem_is_pdp_active(void);
 const char *modem_get_ip_addr(void);
 modem_reg_status_t modem_get_registration(void);
 bool modem_is_sim_ready(void);
+const char *modem_get_operator(void);
 
 /* Driver init (registered as the Zephyr device init callback) */
 int modem_init(const struct device *dev);
@@ -204,6 +207,13 @@ int modem_query_pdp_context(void);
 
 /*Query registration status */
 int modem_request_registration_status();
+
+/* Sends AT+COPS? and parses the response into mdata.mdm_operator. */
+int modem_query_operator(void);
+
+int quectel_bgxx_enable_roaming_service();
+
+int modem_get_ceer();
 
 /*===========================================================================*/
 /* Internal Event Bridge (core.c URC parsing -> lte_modem_manager.c state   */
