@@ -27,7 +27,7 @@
 #define MDM_UART_DEV			  DEVICE_DT_GET(MDM_UART_NODE)
 #define MDM_CMD_TIMEOUT			  K_SECONDS(10)
 #define MDM_CMD_CONN_TIMEOUT		  K_SECONDS(120)
-#define MDM_REGISTRATION_TIMEOUT	  K_SECONDS(180)
+#define MDM_REGISTRATION_TIMEOUT	  K_SECONDS(600)
 #define MDM_SENDMSG_SLEEP		  K_MSEC(1)
 #define MDM_MAX_DATA_LENGTH		  1024
 #define MDM_RECV_MAX_BUF		  30
@@ -214,6 +214,10 @@ int modem_query_operator(void);
 int quectel_bgxx_enable_roaming_service();
 
 int modem_get_ceer();
+
+int run_modem_diagnostics();
+
+int query_roaming_service_status(void);
 
 /*===========================================================================*/
 /* Internal Event Bridge (core.c URC parsing -> lte_modem_manager.c state   */

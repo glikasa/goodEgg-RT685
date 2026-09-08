@@ -312,7 +312,7 @@ static void begin_lte_connect(void) {
     }
     /* LTE registration + PDP activation routinely takes longer than WiFi
      * association + DHCP. */
-    k_timer_start(&ctx.connect_timer, K_SECONDS(240), K_NO_WAIT);
+    k_timer_start(&ctx.connect_timer, K_SECONDS(600), K_NO_WAIT);
     set_state(NMGR_STATE_LTE_CONNECTING, "LTE_CONNECTING");
 }
 

@@ -294,6 +294,8 @@ static void on_setup_ok(modem_ctx_t *c) {
     LOG_INF("Setup complete, checking registration...");
     k_timer_stop(&c->timer);
     k_timer_start(&c->timer, MDM_REGISTRATION_TIMEOUT, K_NO_WAIT);
+    
+    query_roaming_service_status();
     /* Query initial registration status */
     modem_request_registration_status();
     //dispatch_event(MODEM_EVT_READY);
@@ -325,6 +327,7 @@ static void on_registered(modem_ctx_t *c) {
     //     LOG_WRN("Operator query failed: %d", ret);
     // }
     dispatch_event(MODEM_EVT_REGISTERED);
+    run_modem_diagnostics();
     k_msleep(10000);
     /* Auto-connect if requested */
     if(c->pdp_requested) {

@@ -9,12 +9,318 @@
 #include <zephyr/drivers/uart.h>
 #include <zephyr/logging/log.h>
 
+#include "modem_cmd_handler.h"
 #include "quectel-bg9xx.h"
 #include "quectel-bg9xx-socket.h"
 
 #define DT_DRV_COMPAT quectel_bg9xx
 
 LOG_MODULE_REGISTER(modem_core, CONFIG_MODEM_LOG_LEVEL);
+
+static int on_cmd_qcfg_roamservice(struct modem_cmd_handler_data *data,
+                                   uint16_t len, uint8_t **argv, uint16_t argc)
+{
+	/* Response format: +QCFG: "roamservice",<roam_mode> */
+	if (argc < 1) {
+		return 0;
+	}
+
+	int roam_mode = atoi((char *)argv[0]);
+	const char *mode_str;
+
+	switch (roam_mode) {
+	case 1:   mode_str = "DISABLED (1)"; break;
+	case 2:   mode_str = "ENABLED (2)"; break;
+	case 255: mode_str = "AUTO MODE (255)"; break;
+	default:  mode_str = "UNKNOWN"; break;
+	}
+
+	LOG_INF("[QCFG] Roaming Service Mode: %s", mode_str);
+
+	if (roam_mode == 1) {
+		LOG_WRN("Roaming is explicitly DISABLED on modem! Cellular attach to roaming towers will fail.");
+	}
+
+	return 0;
+}
+
+int query_roaming_service_status(void)
+{
+	int ret;
+
+	static const struct setup_cmd roam_cmds[] = {
+		SETUP_CMD("AT+QCFG=\"roamservice\"", "+QCFG: \"roamservice\",",
+			  on_cmd_qcfg_roamservice, 1U, ","),
+	};
+
+	ret = modem_cmd_handler_setup_cmds(&mctx.iface, &mctx.cmd_handler,
+					    roam_cmds, ARRAY_SIZE(roam_cmds),
+					    &mdata.sem_response, MDM_CMD_TIMEOUT);
+	if (ret < 0) {
+		LOG_ERR("Failed to query roamservice setting: %d", ret);
+		return ret;
+	}
+
+	return 0;
+}
+/* -------------------------------------------------------------------------
+ * Response Callbacks (Parse & Log directly, zero memory allocation)
+ * ------------------------------------------------------------------------- */
+MODEM_CMD_DEFINE(on_cmd_cgreg) 
+{
+	/* Response: +CGREG: <n>,<stat>[,<lac>,<ci>[,<AcT>]] */
+	if (argc < 2) {
+		return 0;
+	}
+
+	int stat = atoi(argv[1]);
+	const char *stat_str;
+
+	switch (stat) {
+	case 0: stat_str = "Not registered"; break;
+	case 1: stat_str = "Registered (Home)"; break;
+	case 2: stat_str = "Searching/Attaching"; break;
+	case 3: stat_str = "Registration Denied"; break;
+	case 4: stat_str = "Unknown"; break;
+	case 5: stat_str = "Registered (Roaming)"; break;
+	default: stat_str = "Invalid"; break;
+	}
+
+	/* Optional <AcT> field present when <n>=2 */
+	if (argc >= 5) {
+		int act = atoi(argv[4]);
+		const char *act_str = (act == 0) ? "GSM" :
+				      (act == 2) ? "UTRAN" :
+				      (act == 3) ? "GSM/EGPRS" :
+				      (act == 7) ? "E-UTRAN (LTE)" : "Other";
+
+		LOG_INF("[CGREG] Stat: %d (%s) | AcT: %s (%d)", stat, stat_str, act_str, act);
+	} else {
+		LOG_INF("[CGREG] Stat: %d (%s)", stat, stat_str);
+	}
+
+	return 0;
+}
+
+MODEM_CMD_DEFINE(on_cmd_cereg)
+{
+    if (argc < 1) {
+        return 0;
+    }
+
+    /* When AT+CEREG=1 URC fires, argv[0] contains <stat>. 
+     * When responding to a query, argv[0] is <n> and argv[1] is <stat>. */
+    int stat = (argc >= 2) ? atoi(argv[1]) : atoi(argv[0]);
+    LOG_INF("CEREG URC Event: Stat=%d", stat);
+
+    modem_ievt_t ievt;
+    switch (stat) {
+    case 0:
+        mdata.registration = MODEM_REG_NOT_REGISTERED;
+        ievt = IEVT_REG_LOST;
+        break;
+    case 1:
+        mdata.registration = MODEM_REG_REGISTERED_HOME;
+        ievt = IEVT_REG_HOME;
+        break;
+    case 2:
+        mdata.registration = MODEM_REG_SEARCHING;
+        ievt = IEVT_REG_SEARCHING;
+        break;
+    case 3:
+        mdata.registration = MODEM_REG_DENIED;
+        ievt = IEVT_REG_DENIED;
+        break;
+    case 5:
+        mdata.registration = MODEM_REG_REGISTERED_ROAMING;
+        ievt = IEVT_REG_ROAMING;
+        break;
+    default:
+        mdata.registration = MODEM_REG_UNKNOWN;
+        ievt = IEVT_REG_LOST;
+        break;
+    }
+    modem_post_internal_event(ievt);
+    return 0;
+}
+
+MODEM_CMD_DEFINE(on_cmd_cgatt)
+{
+	/* +CGATT: <state> */
+	if (argc >= 1) {
+		int state = atoi(argv[0]);
+		LOG_INF("[CGATT] Packet Domain Attach Status: %s (%d)",
+			state == 1 ? "ATTACHED" : "DETACHED", state);
+	}
+	return 0;
+}
+
+MODEM_CMD_DEFINE(on_cmd_cgdcont)
+{
+
+    /* Response: +CGDCONT: <cid>,<PDP_type>,<APN>,<PDP_addr>,<data_comp>,<head_comp>,<IPv4_addr_alloc>,<request_type> */
+	if (argc < 3) {
+		return 0;
+	}
+
+	const char *cid = argv[0];
+	const char *pdp_type = argv[1];
+	const char *apn = (argv[2][0] != '\0' && strcmp((char *)argv[2], "\"\"") != 0) 
+			  ? (char *)argv[2] : "[NONE/DEFAULT]";
+
+	/* Optional <PDP_addr> parameter at argv[3] */
+	const char *pdp_addr = (argc >= 4 && argv[3][0] != '\0' && strcmp((char *)argv[3], "\"\"") != 0) 
+			       ? (char *)argv[3] : "0.0.0.0";
+
+	LOG_INF("[CGDCONT] CID: %s | Type: %s | APN: %s | Addr: %s",
+		cid, pdp_type, apn, pdp_addr);
+
+	return 0;
+}
+
+MODEM_CMD_DEFINE(on_cmd_qicsgp)
+{
+	/* +QICSGP: <context_type>,"<APN>","<user>","<pass>",<auth> */
+	if (argc >= 5) {
+		int auth = atoi(argv[4]);
+		LOG_INF("[QICSGP] Type: %s | APN: %s | Auth Mode: %s (%d)",
+			argv[0], argv[1],
+			auth == 0 ? "NONE" : auth == 1 ? "PAP" : auth == 2 ? "CHAP" : "PAP/CHAP",
+			auth);
+	}
+	return 0;
+}
+
+
+MODEM_CMD_DEFINE(on_cmd_qiact)
+{
+    char buf[64];
+    size_t out_len;
+    char *p;
+    int state;
+
+    out_len = net_buf_linearize(buf, sizeof(buf) - 1, data->rx_buf, 0, len);
+    buf[out_len] = '\0';
+
+    p = buf;
+    while (*p == ' ') p++;
+
+    /* Parse context ID */
+    mdata.pdp_context_id = atoi(p);
+
+    /* Find state */
+    p = strchr(p, ',');
+    if (!p) return -EINVAL;
+    p++;
+    state = atoi(p);
+    mdata.pdp_active = (state == 1);
+
+    /* Find type */
+    p = strchr(p, ',');
+    if (!p) return -EINVAL;
+    p++;
+    mdata.pdp_type = atoi(p);
+
+    /* Find IP address */
+    p = strchr(p, ',');
+    if (p) {
+        p++;
+        if (*p == '"') p++;
+
+        int i = 0;
+        while (*p != '"' && *p != '\0' && *p != '\r' &&
+               i < sizeof(mdata.pdp_ip_address) - 1) {
+            mdata.pdp_ip_address[i++] = *p++;
+        }
+        mdata.pdp_ip_address[i] = '\0';
+    }
+
+    LOG_INF("PDP Context %d: active=%d, type=%d, IP=%s",
+            mdata.pdp_context_id, mdata.pdp_active,
+            mdata.pdp_type, mdata.pdp_ip_address);
+
+    return 0;
+}
+
+MODEM_CMD_DEFINE(on_cmd_cops)
+{
+	/* Response format: +COPS: <mode>[,<format>[,<oper>][,<Act>]] */
+	if (argc < 1) {
+		return 0;
+	}
+
+	int mode = atoi(argv[0]);
+	const char *mode_str;
+
+	switch (mode) {
+	case 0: mode_str = "Automatic"; break;
+	case 1: mode_str = "Manual"; break;
+	case 2: mode_str = "Deregistered"; break;
+	case 3: mode_str = "Set Format Only"; break;
+	case 4: mode_str = "Manual/Automatic"; break;
+	default: mode_str = "Unknown"; break;
+	}
+
+	/* If no operator is selected, modem returns only <mode> */
+	if (argc < 3) {
+		LOG_INF("[COPS] Mode: %s (%d) | No Operator Selected", mode_str, mode);
+		return 0;
+	}
+
+	const char *oper = argv[2];
+	const char *act_str = "N/A";
+
+	if (argc >= 4) {
+		int act = atoi(argv[3]);
+		switch (act) {
+		case 0:   act_str = "GSM"; break;
+		case 2:   act_str = "UTRAN (3G)"; break;
+		case 3:   act_str = "GSM W/EGPRS"; break;
+		case 4:   act_str = "UTRAN W/HSDPA"; break;
+		case 5:   act_str = "UTRAN W/HSUPA"; break;
+		case 6:   act_str = "UTRAN HSDPA/HSUPA"; break;
+		case 7:   act_str = "E-UTRAN (LTE)"; break;
+		case 100: act_str = "CDMA"; break;
+		default:  act_str = "Unknown"; break;
+		}
+	}
+
+	LOG_INF("[COPS] Mode: %s (%d) | Operator: %s | Access Tech: %s",
+		mode_str, mode, oper, act_str);
+
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------
+ * Command Array & Execution
+ * ------------------------------------------------------------------------- */
+
+int run_modem_diagnostics(void)
+{
+	int ret;
+
+	static const struct setup_cmd diag_cmds[] = {
+        SETUP_CMD("AT+COPS?", "+COPS: ", on_cmd_cops, 1U, ","),
+		// SETUP_CMD("AT+CREG?",  "+CREG: ",  on_cmd_cregs,    1U, ","),
+		// SETUP_CMD("AT+CGREG?", "+CGREG: ", on_cmd_cgreg,   1U, ","),
+		// SETUP_CMD("AT+CEREG?", "+CEREG: ", on_cmd_cereg,   1U, ","),
+		SETUP_CMD("AT+CGATT?", "+CGATT: ", on_cmd_cgatt,   1U, ","),
+		SETUP_CMD("AT+CGDCONT?", "+CGDCONT: ", on_cmd_cgdcont, 3U, ","),
+		SETUP_CMD("AT+QICSGP=1", "+QICSGP: ", on_cmd_qicsgp,  1U, ","),
+		SETUP_CMD("AT+QIACT?", "+QIACT: ", on_cmd_qiact,   1U, ","),
+	};
+
+	ret = modem_cmd_handler_setup_cmds(&mctx.iface, &mctx.cmd_handler,
+					    diag_cmds, ARRAY_SIZE(diag_cmds),
+					    &mdata.sem_response, MDM_CMD_TIMEOUT);
+	if (ret < 0) {
+		LOG_ERR("Modem diagnostics failed: %d", ret);
+		return ret;
+	}
+	return 0;
+}
+
 
 /*===========================================================================*/
 /* Global Instances                                                          */
@@ -478,6 +784,7 @@ int modem_run_setup_cmds(void)
         SETUP_CMD("AT+CGSN", "", on_cmd_atcmdinfo_imei, 0U, ""),
         SETUP_CMD("AT+CPIN?", "+CPIN: ", on_cmd_atcmdinfo_cpin, 1U, ""),
         SETUP_CMD_NOHANDLE("AT+CREG=1"),
+        SETUP_CMD_NOHANDLE("AT+CEREG=1"), /* Enable 4G LTE network registration URCs */
     };
 
     ret = modem_cmd_handler_setup_cmds(&mctx.iface, &mctx.cmd_handler,
@@ -501,7 +808,7 @@ int modem_run_setup_cmds(void)
         LOG_INF("Roaming service enabled");
     }
     snprintk(apn_cmd, sizeof(apn_cmd),
-             "AT+QICSGP=1,1,\"%s\",\"%s\",\"%s\",3",
+             "AT+QICSGP=1,1,\"%s\",\"%s\",\"%s\",0",
              MDM_APN, MDM_USERNAME, MDM_PASSWORD);
     LOG_INF("Sending APN configuration: %s", apn_cmd);
     ret = modem_cmd_send_sync(apn_cmd, MDM_CMD_TIMEOUT);
@@ -599,33 +906,33 @@ MODEM_CMD_DEFINE(on_cmd_creg) {
 
     LOG_INF("+CREG: %d", stat);
 
-    switch (stat) {
-    case 0:
-        mdata.registration = MODEM_REG_NOT_REGISTERED;
-        ievt = IEVT_REG_LOST;
-        break;
-    case 1:
-        mdata.registration = MODEM_REG_REGISTERED_HOME;
-        ievt = IEVT_REG_HOME;
-        break;
-    case 2:
-        mdata.registration = MODEM_REG_SEARCHING;
-        ievt = IEVT_REG_SEARCHING;
-        break;
-    case 3:
-        mdata.registration = MODEM_REG_DENIED;
-        ievt = IEVT_REG_DENIED;
-        break;
-    case 5:
-        mdata.registration = MODEM_REG_REGISTERED_ROAMING;
-        ievt = IEVT_REG_ROAMING;
-        break;
-    default:
-        mdata.registration = MODEM_REG_UNKNOWN;
-        ievt = IEVT_REG_LOST;
-        break;
-    }
-    modem_post_internal_event(ievt);
+    // switch (stat) {
+    // case 0:
+    //     mdata.registration = MODEM_REG_NOT_REGISTERED;
+    //     ievt = IEVT_REG_LOST;
+    //     break;
+    // case 1:
+    //     mdata.registration = MODEM_REG_REGISTERED_HOME;
+    //     ievt = IEVT_REG_HOME;
+    //     break;
+    // case 2:
+    //     mdata.registration = MODEM_REG_SEARCHING;
+    //     ievt = IEVT_REG_SEARCHING;
+    //     break;
+    // case 3:
+    //     mdata.registration = MODEM_REG_DENIED;
+    //     ievt = IEVT_REG_DENIED;
+    //     break;
+    // case 5:
+    //     mdata.registration = MODEM_REG_REGISTERED_ROAMING;
+    //     ievt = IEVT_REG_ROAMING;
+    //     break;
+    // default:
+    //     mdata.registration = MODEM_REG_UNKNOWN;
+    //     ievt = IEVT_REG_LOST;
+    //     break;
+    // }
+    // modem_post_internal_event(ievt);
     return 0;
 }
 
@@ -633,13 +940,13 @@ MODEM_CMD_DEFINE(on_cmd_creg) {
 int modem_request_registration_status() {
 
     struct modem_cmd reg_cmd[] = {
-        MODEM_CMD("+CREG: ", on_cmd_creg, 2U, ","),
+        MODEM_CMD("+CEREG: ", on_cmd_cereg, 2U, ","),
     };
 
     return modem_cmd_send_with_handler(
                 reg_cmd, 
                 ARRAY_SIZE(reg_cmd),
-                "AT+CREG?", MDM_CMD_TIMEOUT);
+                "AT+CEREG?", MDM_CMD_TIMEOUT);
 }
 
 /*===========================================================================*/
@@ -662,7 +969,8 @@ static const struct modem_cmd unsol_cmds[] = {
     // MODEM_CMD_ARGS_MAX("+CREG: ", on_cmd_creg, 1U, 2U, ","),
     /* Registration URCs */
     MODEM_CMD("+CREG: ", on_cmd_creg, 1U, ","),
-
+    /* 4G/LTE Registration URC (Handles 1 to 5 args) */
+    MODEM_CMD_ARGS_MAX("+CEREG: ", on_cmd_cereg, 1U, 5U, ","),
     /* Power/ready URCs */
     MODEM_CMD("RDY", on_cmd_unsol_rdy, 0U, ""),
     MODEM_CMD("NORMAL POWER DOWN", on_cmd_unsol_power_down, 0U, ""),
