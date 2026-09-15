@@ -119,7 +119,7 @@ static const modem_state_transition_t transitions[] = {
     { MODEM_STATE_REGISTERING,   IEVT_REG_ROAMING,  MODEM_STATE_REGISTERED,    on_registered },
     { MODEM_STATE_REGISTERING,   IEVT_REG_SEARCHING,MODEM_STATE_REGISTERING,   NULL },  /* Stay, no action */
     { MODEM_STATE_REGISTERING,   IEVT_REG_DENIED,   MODEM_STATE_OFF,           on_reg_fail },
-    { MODEM_STATE_REGISTERING,   IEVT_REG_LOST,     MODEM_STATE_REGISTERING,   NULL },
+    { MODEM_STATE_REGISTERING,   IEVT_REG_LOST,     MODEM_STATE_REGISTERING,   on_setup_ok },
     { MODEM_STATE_REGISTERING,   IEVT_TIMEOUT,      MODEM_STATE_OFF,           on_reg_timeout },
     { MODEM_STATE_REGISTERING,   IEVT_STOP,         MODEM_STATE_OFF,           on_stop_direct },
 

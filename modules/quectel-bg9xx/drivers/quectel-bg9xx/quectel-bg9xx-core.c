@@ -763,6 +763,26 @@ int modem_get_ceer(){
     return 0;
 }
 
+/* Turn functionality ON (AT+CFUN=1) or OFF (AT+CFUN=0) */
+static int modem_soft_reboot(){
+
+	int ret;
+
+	static const struct setup_cmd reboot_cmds[] = {
+
+		SETUP_CMD_NOHANDLE("AT+CFUN=0"),
+		SETUP_CMD_NOHANDLE("AT+CFUN=1"), 
+	};
+
+	ret = modem_cmd_handler_setup_cmds(&mctx.iface, &mctx.cmd_handler,
+					    reboot_cmds, ARRAY_SIZE(reboot_cmds),
+					    &mdata.sem_response, MDM_CMD_TIMEOUT);
+	if (ret < 0) {
+		LOG_ERR("Modem soft reboot failed: %d", ret);
+		return ret;
+	}
+	return 0;
+}
 
 /*===========================================================================*/
 /* Command Sequences (state machine drives these; tables stay local since   */
@@ -817,6 +837,7 @@ int modem_run_setup_cmds(void)
         LOG_ERR("APN configuration failed: %d", ret);
         return ret;
     }
+    modem_soft_reboot();
     return 0;
 }
 
@@ -839,6 +860,8 @@ int modem_query_operator(void){
     return modem_cmd_send_with_handler(cops_cmd, ARRAY_SIZE(cops_cmd),
                                         "AT+COPS?", MDM_CMD_TIMEOUT);
 }
+
+
 
 /*===========================================================================*/
 /* URC Handlers                                                              */
