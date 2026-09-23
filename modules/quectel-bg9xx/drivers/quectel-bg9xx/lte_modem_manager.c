@@ -119,7 +119,7 @@ static const modem_state_transition_t transitions[] = {
     { MODEM_STATE_REGISTERING,   IEVT_REG_ROAMING,  MODEM_STATE_REGISTERED,    on_registered },
     { MODEM_STATE_REGISTERING,   IEVT_REG_SEARCHING,MODEM_STATE_REGISTERING,   NULL },  /* Stay, no action */
     { MODEM_STATE_REGISTERING,   IEVT_REG_DENIED,   MODEM_STATE_OFF,           on_reg_fail },
-    { MODEM_STATE_REGISTERING,   IEVT_REG_LOST,     MODEM_STATE_REGISTERING,   on_setup_ok },
+    { MODEM_STATE_REGISTERING,   IEVT_REG_LOST,     MODEM_STATE_REGISTERING,   NULL },
     { MODEM_STATE_REGISTERING,   IEVT_TIMEOUT,      MODEM_STATE_OFF,           on_reg_timeout },
     { MODEM_STATE_REGISTERING,   IEVT_STOP,         MODEM_STATE_OFF,           on_stop_direct },
 
@@ -198,8 +198,9 @@ static void dispatch_event(modem_evt_t evt) {
 
 static void process_event(modem_ievt_t evt) {
 
-    for (int i = 0; i < TRANSITION_COUNT; i++) {
-        if (transitions[i].state == ctx.state &&
+    for(int i = 0; i < TRANSITION_COUNT; i++) {
+
+        if(transitions[i].state == ctx.state &&
             transitions[i].event == evt) {
 
             modem_state_t old = ctx.state;
@@ -295,7 +296,7 @@ static void on_setup_ok(modem_ctx_t *c) {
     k_timer_stop(&c->timer);
     k_timer_start(&c->timer, MDM_REGISTRATION_TIMEOUT, K_NO_WAIT);
     
-    query_roaming_service_status();
+    //query_roaming_service_status();
     /* Query initial registration status */
     modem_request_registration_status();
     //dispatch_event(MODEM_EVT_READY);
@@ -327,8 +328,8 @@ static void on_registered(modem_ctx_t *c) {
     //     LOG_WRN("Operator query failed: %d", ret);
     // }
     dispatch_event(MODEM_EVT_REGISTERED);
-    run_modem_diagnostics();
-    k_msleep(10000);
+    //run_modem_diagnostics();
+    //k_msleep(10000);
     /* Auto-connect if requested */
     if(c->pdp_requested) {
 

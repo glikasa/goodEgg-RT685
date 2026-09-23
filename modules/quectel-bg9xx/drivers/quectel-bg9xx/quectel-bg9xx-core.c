@@ -291,6 +291,70 @@ MODEM_CMD_DEFINE(on_cmd_cops)
 	return 0;
 }
 
+/*===========================================================================*/
+/* Dual (U)SIM Card Switch (AT+QDSIM) Handler & API                          */
+/*===========================================================================*/
+
+/* Handler: +QDSIM: <slot> */
+MODEM_CMD_DEFINE(on_cmd_qdsim)
+{
+    /*
+     * The response string is +QDSIM: <slot>
+     * argv[0] contains the <slot> integer string
+     */
+    if (argc >= 1) {
+        int sim_slot = modem_atoi((const char *)argv[0], -1, "sim_slot", __func__);
+        LOG_INF("QDSIM response sim slot: %d", sim_slot);
+    } else {
+        LOG_ERR("Invalid arguments for QDSIM response");
+        return -EINVAL;
+    }
+    
+    return 0;
+}
+
+/**
+ * @brief Synchronously query the active (U)SIM card slot.
+ *
+ * @param slot Pointer to store the retrieved SIM slot (0 = Slot 1, 1 = Slot 2).
+ * @return 0 on success, negative errno code on failure.
+ */
+int modem_get_sim_slot(){
+
+    int ret;
+    struct modem_cmd qdsim_cmd[] = {
+        MODEM_CMD("+QDSIM: ", on_cmd_qdsim, 1U, ""),
+    };
+
+    return modem_cmd_send_with_handler(qdsim_cmd, ARRAY_SIZE(qdsim_cmd),
+                                      "AT+QDSIM?", MDM_CMD_TIMEOUT);
+    return 0;
+}
+
+/**
+ * @brief Synchronously set the active (U)SIM card slot.
+ * 
+ * Note: The configuration is saved automatically to NVRAM. 
+ * The new SIM selection takes effect ONLY after the module is restarted.
+ *
+ * @param slot 0 to select SIM slot 1, 1 to select SIM slot 2.
+ * @return 0 on success, negative errno code on failure.
+ */
+int modem_set_sim_slot(int slot){
+
+    char cmd[32];
+    int ret;
+    /* Format the command */
+    snprintk(cmd, sizeof(cmd), "AT+QDSIM=%d", slot);
+
+    /* Send execution command */
+    ret = modem_cmd_send_sync(cmd, MDM_CMD_TIMEOUT);
+    if (ret < 0) {
+        LOG_ERR("Failed to set SIM slot (AT+QDSIM): %d", ret);
+        return ret;
+    }
+    return 0;
+}
 
 /* -------------------------------------------------------------------------
  * Command Array & Execution
@@ -803,7 +867,7 @@ int modem_run_setup_cmds(void)
         SETUP_CMD("AT+CGMR", "", on_cmd_atcmdinfo_revision, 0U, ""),
         SETUP_CMD("AT+CGSN", "", on_cmd_atcmdinfo_imei, 0U, ""),
         SETUP_CMD("AT+CPIN?", "+CPIN: ", on_cmd_atcmdinfo_cpin, 1U, ""),
-        SETUP_CMD_NOHANDLE("AT+CREG=1"),
+        //SETUP_CMD_NOHANDLE("AT+CREG=1"),
         SETUP_CMD_NOHANDLE("AT+CEREG=1"), /* Enable 4G LTE network registration URCs */
     };
 
@@ -815,6 +879,8 @@ int modem_run_setup_cmds(void)
         LOG_ERR("Setup commands failed: %d", ret);
         return ret;
     }
+
+    modem_set_sim_slot(0);
     if(!mdata.sim_ready) {
 
         LOG_ERR("SIM not ready");
@@ -828,7 +894,7 @@ int modem_run_setup_cmds(void)
         LOG_INF("Roaming service enabled");
     }
     snprintk(apn_cmd, sizeof(apn_cmd),
-             "AT+QICSGP=1,1,\"%s\",\"%s\",\"%s\",0",
+             "AT+QICSGP=1,1,\"%s\",\"%s\",\"%s\",1",
              MDM_APN, MDM_USERNAME, MDM_PASSWORD);
     LOG_INF("Sending APN configuration: %s", apn_cmd);
     ret = modem_cmd_send_sync(apn_cmd, MDM_CMD_TIMEOUT);
@@ -837,7 +903,6 @@ int modem_run_setup_cmds(void)
         LOG_ERR("APN configuration failed: %d", ret);
         return ret;
     }
-    modem_soft_reboot();
     return 0;
 }
 
