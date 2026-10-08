@@ -874,6 +874,9 @@ int modem_run_setup_cmds(void)
     ret = modem_cmd_handler_setup_cmds(&mctx.iface, &mctx.cmd_handler,
                                         setup_cmds, ARRAY_SIZE(setup_cmds),
                                         &mdata.sem_response, MDM_CMD_TIMEOUT);
+
+    modem_set_sim_slot(0);
+    modem_get_sim_slot();
     if(ret < 0) {
 
         LOG_ERR("Setup commands failed: %d", ret);
