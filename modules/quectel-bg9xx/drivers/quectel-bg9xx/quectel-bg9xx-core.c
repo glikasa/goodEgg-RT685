@@ -303,13 +303,14 @@ MODEM_CMD_DEFINE(on_cmd_qdsim)
      * argv[0] contains the <slot> integer string
      */
     if (argc >= 1) {
+
         int sim_slot = modem_atoi((const char *)argv[0], -1, "sim_slot", __func__);
         LOG_INF("QDSIM response sim slot: %d", sim_slot);
     } else {
+
         LOG_ERR("Invalid arguments for QDSIM response");
         return -EINVAL;
     }
-    
     return 0;
 }
 
@@ -321,14 +322,13 @@ MODEM_CMD_DEFINE(on_cmd_qdsim)
  */
 int modem_get_sim_slot(){
 
-    int ret;
     struct modem_cmd qdsim_cmd[] = {
         MODEM_CMD("+QDSIM: ", on_cmd_qdsim, 1U, ""),
     };
-
-    return modem_cmd_send_with_handler(qdsim_cmd, ARRAY_SIZE(qdsim_cmd),
-                                      "AT+QDSIM?", MDM_CMD_TIMEOUT);
-    return 0;
+    return modem_cmd_send_with_handler(qdsim_cmd, 
+			ARRAY_SIZE(qdsim_cmd), 
+			"AT+QDSIM?", 
+			MDM_CMD_TIMEOUT);
 }
 
 /**
@@ -881,6 +881,7 @@ int modem_run_setup_cmds(void)
     }
 
     modem_set_sim_slot(0);
+    modem_get_sim_slot();
     if(!mdata.sim_ready) {
 
         LOG_ERR("SIM not ready");
