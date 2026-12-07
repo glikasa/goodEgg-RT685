@@ -293,26 +293,34 @@ static void set_state(nmgr_state_t new_state, const char *name) {
 /* see process_event()'s override rule below.                              */
 /*===========================================================================*/
 
+/* A transport that failed to even start will never report a result, so cut
+ * its connect timeout short. Not zero: if both transports refuse to start,
+ * failover would otherwise ping-pong between them without pause. */
+#define START_FAILED_TIMEOUT_SEC 5
+
 static void begin_wifi_connect(void) {
 
+    int timeout_sec = CONFIG_NETWORK_MANAGER_CONN_TIMEOUT_SEC;
     int ret = wifi_service_enable();
     if (ret < 0 && ret != -EALREADY) {
         LOG_WRN("wifi_service_enable failed: %d", ret);
+        timeout_sec = START_FAILED_TIMEOUT_SEC;
     }
-    k_timer_start(&ctx.connect_timer,
-                 K_SECONDS(CONFIG_NETWORK_MANAGER_CONN_TIMEOUT_SEC), K_NO_WAIT);
+    k_timer_start(&ctx.connect_timer, K_SECONDS(timeout_sec), K_NO_WAIT);
     set_state(NMGR_STATE_WIFI_CONNECTING, "WIFI_CONNECTING");
 }
 
 static void begin_lte_connect(void) {
 
+    /* LTE registration + PDP activation routinely takes longer than WiFi
+     * association + DHCP. */
+    int timeout_sec = 600;
     int ret = lte_service_enable();
     if (ret < 0 && ret != -EALREADY) {
         LOG_WRN("lte_service_enable failed: %d", ret);
+        timeout_sec = START_FAILED_TIMEOUT_SEC;
     }
-    /* LTE registration + PDP activation routinely takes longer than WiFi
-     * association + DHCP. */
-    k_timer_start(&ctx.connect_timer, K_SECONDS(600), K_NO_WAIT);
+    k_timer_start(&ctx.connect_timer, K_SECONDS(timeout_sec), K_NO_WAIT);
     set_state(NMGR_STATE_LTE_CONNECTING, "LTE_CONNECTING");
 }
 

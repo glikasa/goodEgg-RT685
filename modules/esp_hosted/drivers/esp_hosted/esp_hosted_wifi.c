@@ -1,663 +1,672 @@
 /*
- * Copyright (c) 2025 Arduino SA
- *
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * ESP-Hosted Wi-Fi offload driver for Zephyr (esp-hosted-mcu, RPC V2).
+ *
+ * The co-processor runs the Wi-Fi stack and Zephyr runs IP. This file is the
+ * Zephyr side: two Ethernet-L2 net devices, "sta_if" and "sap_if", whose
+ * wifi_mgmt operations and frames go through the co-processor API
+ * (esp_hosted_cp.h).
+ *
+ * Bringing the co-processor up (reset, SDIO enumeration, handshake, Wi-Fi
+ * start) takes seconds, so it runs on its own thread; the interfaces stay
+ * down until it has completed and supplied the MAC addresses.
  */
 
-#include <pb_encode.h>
-#include <pb_decode.h>
-#include <esp_hosted_proto.pb.h>
-#include "zephyr/device.h"
-#include "zephyr/sys/printk.h"
-#include <esp_hosted_wifi.h>
-#include <esp_hosted_hal_sdio.h>
-#include <esp_hosted_util.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 
-#include <stdint.h>
+#include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/net/net_pkt.h>
+#include <zephyr/net/wifi_mgmt.h>
+#include <zephyr/net/wifi_nm.h>
+#include <zephyr/net/conn_mgr/connectivity_wifi_mgmt.h>
 
-#define DT_DRV_COMPAT espressif_esp_hosted_sdio
-
+#include "esp_hosted_cp.h"
+#include "eh_zephyr_port.h"
 
 LOG_MODULE_REGISTER(esp_hosted, CONFIG_WIFI_LOG_LEVEL);
 
-#define SDHC_NODE DT_BUS(DT_DRV_INST(0))
-#define WIFI_NODE DT_DRV_INST(0)
-#define WIFI_FUNC_NUM DT_REG_ADDR(WIFI_NODE)
+#define BRINGUP_ATTEMPTS   3
+#define BRINGUP_BACKOFF_MS 2000
+#define BRINGUP_STACK_SIZE 4096
+/* How long a connect issued during bring-up waits for it to finish. */
+#define CONNECT_WAIT_MS    15000
 
-static struct k_thread esp_hosted_event_thread;
-K_THREAD_STACK_DEFINE(esp_hosted_event_stack, CONFIG_WIFI_ESP_HOSTED_EVENT_TASK_STACK_SIZE);
+/* bring_up_evt bits: bring-up finished, successfully or not. */
+#define BRINGUP_DONE BIT(0)
 
-K_MSGQ_DEFINE(esp_hosted_msgq, sizeof(CtrlMsg), 8, 4);
-
-// static esp_hosted_config_t esp_hosted_config = {
-// 	.reset_gpio = GPIO_DT_SPEC_INST_GET(0, reset_gpios),
-// 	.dataready_gpio = GPIO_DT_SPEC_INST_GET(0, dataready_gpios),
-// 	.handshake_gpio = GPIO_DT_SPEC_INST_GET(0, handshake_gpios),
-// 	.spi_bus = SPI_DT_SPEC_INST_GET(0, ESP_HOSTED_SPI_CONFIG)};
-
-static esp_hosted_config_t esp_hosted_config = {
-
-	.reset_gpio = GPIO_DT_SPEC_INST_GET(0, reset_gpios),
-	//.sdio_int_gpio = GPIO_DT_SPEC_INST_GET_OR(0, sdio_int_gpios, {0}),
-	.sdhc_dev = DEVICE_DT_GET(SDHC_NODE)   //DEVICE_DT_INST_GET(0)
+struct esp_hosted_if {
+	struct net_if *iface;
+	uint8_t mac[WIFI_MAC_ADDR_LEN];
+	enum wifi_iface_state state;
 };
-static esp_hosted_data_t esp_hosted_data = {0};
 
-static int esp_hosted_recv(struct net_if *, void *, size_t);
-
-static size_t esp_hosted_get_iface(const struct device *dev)
-{
-	return (strcmp(dev->name, "sta_if") == 0) ? ESP_HOSTED_STA_IF : ESP_HOSTED_SAP_IF;
-}
-
-static int esp_hosted_request(const struct device *dev, CtrlMsgId msg_id, CtrlMsg *ctrl_msg,
-			      uint32_t timeout)
-{
-	size_t payload_size = 0;
-	esp_frame_t frame = {0};
-	esp_hosted_data_t *data = (esp_hosted_data_t *)dev->data;
-
-	/* Init control message */
-	ctrl_msg->msg_type = CtrlMsgType_Req;
-	ctrl_msg->msg_id = msg_id;
-	ctrl_msg->which_payload = msg_id;
-
-	/* Get packed protobuf size */
-	pb_get_encoded_size(&payload_size, CtrlMsg_fields, ctrl_msg);
-
-	if ((payload_size + TLV_HEADER_SIZE) > ESP_FRAME_MAX_PAYLOAD) {
-		LOG_ERR("payload size > max payload %d", msg_id);
-		return -1;
-	}
-
-	/* Create frame. */
-	frame.if_type = ESP_HOSTED_SERIAL_IF;
-	frame.len = payload_size + TLV_HEADER_SIZE;
-	frame.offset = ESP_FRAME_HEADER_SIZE;
-	frame.seq_num = data->seq_num++;
-
-	frame.ep_type = TLV_HEADER_TYPE_EP;
-	frame.ep_length = 8;
-	memcpy(frame.ep_value, TLV_HEADER_EP_RESP, 8);
-	frame.data_type = TLV_HEADER_TYPE_DATA;
-	frame.data_length = payload_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(frame.data_value, frame.data_length);
-
-	if (!pb_encode(&stream, CtrlMsg_fields, ctrl_msg)) {
-		LOG_ERR("failed to encode protobuf");
-		return -1;
-	}
-
-	/* Update frame checksum and send the frame. */
-	frame.checksum = esp_hosted_frame_checksum(&frame);
-	if (esp_hosted_hal_sdio_transfer(dev, &frame, NULL, ESP_FRAME_SIZE_ROUND(frame))) {
-		LOG_ERR("request %d failed", msg_id);
-		return -1;
-	}
-	return 0;
-}
-
-static int esp_hosted_response(const struct device *dev, CtrlMsgId msg_id, CtrlMsg *ctrl_msg,
-			       uint32_t timeout)
-{
-	if (k_msgq_get(&esp_hosted_msgq, ctrl_msg, K_MSEC(timeout))) {
-		if (timeout == 0) {
-			return 0;
-		}
-		LOG_ERR("failed to receive response for %d", msg_id);
-		return -1;
-	}
-
-	if (ctrl_msg->msg_id != msg_id) {
-		LOG_ERR("expected id %u got id %u", msg_id, ctrl_msg->msg_id);
-		return -1;
-	}
-
-	/* If message type is a response, check the response struct's return value. */
-	if (ctrl_msg->msg_type == CtrlMsgType_Resp && esp_hosted_ctrl_response(ctrl_msg)) {
-		LOG_ERR("response %d failed %d", msg_id, esp_hosted_ctrl_response(ctrl_msg));
-		return -1;
-	}
-
-	return 0;
-}
-
-static int esp_hosted_ctrl(const struct device *dev, CtrlMsgId req_id, CtrlMsg *ctrl_msg,
-			   uint32_t timeout)
-{
-	uint32_t res_id = (req_id - CtrlMsgId_Req_Base) + CtrlMsgId_Resp_Base;
-
-	/* Wait for event message. */
-	if (req_id > CtrlMsgId_Event_Base && req_id < CtrlMsgId_Event_Max &&
-	    esp_hosted_response(dev, req_id, ctrl_msg, timeout)) {
-		return -1;
-	}
-
-	/* Regular control message. */
-	if (req_id > CtrlMsgId_Req_Base && req_id < CtrlMsgId_Req_Max &&
-	    esp_hosted_request(dev, req_id, ctrl_msg, timeout)) {
-		return -1;
-	}
-
-	if (res_id > CtrlMsgId_Resp_Base && res_id < CtrlMsgId_Resp_Max &&
-	    esp_hosted_response(dev, res_id, ctrl_msg, timeout)) {
-		return -1;
-	}
-
-	return 0;
-}
-
-static void esp_hosted_event_task(const struct device *dev, void *p2, void *p3)
-{
-	esp_hosted_data_t *data = dev->data;
-
-	for (;; k_msleep(CONFIG_WIFI_ESP_HOSTED_EVENT_TASK_POLL_MS)) {
-		esp_frame_t frame = {0};
-
-		do {
-			esp_frame_t ffrag = {0};
-
-			if (((ESP_FRAME_SIZE * 2) - frame.len) < ESP_FRAME_SIZE) {
-				/* This shouldn't happen, but if it did stop the thread. */
-				LOG_ERR("spi buffer overflow offset: %d", frame.len);
-				return;
-			}
-
-			if (esp_hosted_hal_sdio_transfer(dev, NULL, &ffrag, ESP_FRAME_SIZE)) {
-				goto restart;
-			}
-
-			if (!ESP_FRAME_CHECK_VALID(ffrag)) {
-				goto restart;
-			}
-
-			if (ffrag.checksum != esp_hosted_frame_checksum(&ffrag)) {
-				LOG_ERR("invalid checksum");
-				goto restart;
-			}
-
-			if (frame.len == 0) {
-				/* First frame */
-				memcpy(&frame, &ffrag, sizeof(esp_frame_t));
-			} else {
-				/* Fragmented frame */
-				if ((frame.seq_num + 1) != ffrag.seq_num) {
-					LOG_ERR("unexpected fragmented frame sequence");
-					goto restart;
-				}
-
-				/* Append the current fragment's payload. */
-				memcpy(frame.payload + frame.len, ffrag.payload, ffrag.len);
-
-				/* Update frame */
-				frame.len += ffrag.len;
-				frame.seq_num++;
-				frame.flags = ffrag.flags;
-				LOG_DBG("received fragmented frame, length: %d", frame.len);
-			}
-		} while (frame.flags & ESP_FRAME_FLAGS_FRAGMENT);
-
-		switch (frame.if_type) {
-		case ESP_HOSTED_SAP_IF:
-		case ESP_HOSTED_STA_IF: {
-			//  printk(">>> Data: ");
-			// for (int i = 0; i < MIN(frame.len, 20); i++) {
-			// 	printk("%02x ", frame.payload[i]);
-			// }
-			// printk("\n");
-			esp_hosted_recv(data->iface[frame.if_type], frame.payload, frame.len);
-			continue;
-		}
-		case ESP_HOSTED_PRIV_IF: {
-			if (frame.priv_pkt_type == ESP_PACKET_TYPE_EVENT &&
-			    frame.event_type == ESP_PRIV_EVENT_INIT) {
-				LOG_INF("chip id %d spi_mhz %d caps 0x%x", frame.event_data[2],
-					frame.event_data[5], frame.event_data[8]);
-			}
-			continue;
-		}
-		case ESP_HOSTED_SERIAL_IF: /* Requires further processing */
-			break;
-		default:
-			LOG_ERR("unexpected interface type %d", frame.if_type);
-			continue;
-		}
-
-#if defined(CONFIG_WIFI_ESP_HOSTED_DEBUG)
-		esp_hosted_frame_dump(&frame);
+struct esp_hosted_data {
+	struct esp_hosted_if ifs[ESP_HOSTED_CP_IF_NUM];
+	struct k_mutex lock; /* serializes wifi_mgmt operations */
+	bool up;             /* co-processor ready, Wi-Fi started */
+	bool disconnecting;  /* STA disconnect requested through wifi_mgmt */
+	scan_result_cb_t scan_cb;
+	/* TX frames are flattened here; the transport copies them on send. */
+	uint8_t tx_buf[NET_ETH_MAX_FRAME_SIZE];
+	struct k_mutex tx_lock;
+#if defined(CONFIG_NET_STATISTICS_WIFI)
+	struct net_stats_wifi stats;
 #endif
+};
 
-		CtrlMsg ctrl_msg = CtrlMsg_init_zero;
-		pb_istream_t stream = pb_istream_from_buffer(frame.data_value, frame.data_length);
+struct esp_hosted_cfg {
+	enum esp_hosted_cp_if itf;
+};
 
-		if (!pb_decode(&stream, CtrlMsg_fields, &ctrl_msg)) {
-			LOG_ERR("failed to decode protobuf");
-			continue;
-		}
+static struct esp_hosted_data esp_hosted_data;
+static const struct esp_hosted_cfg sta_cfg = {.itf = ESP_HOSTED_CP_STA};
+static const struct esp_hosted_cfg ap_cfg = {.itf = ESP_HOSTED_CP_AP};
 
-		switch (ctrl_msg.msg_id) {
-		case CtrlMsgId_Event_Heartbeat:
-			data->last_hb_ms = k_uptime_get();
-			continue;
-		case CtrlMsgId_Event_StationConnectedToAP: {
-			data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_COMPLETED;
-			net_if_dormant_off(data->iface[ESP_HOSTED_STA_IF]);
-			wifi_mgmt_raise_connect_result_event(data->iface[ESP_HOSTED_STA_IF], 0);
-			continue;
-		}
-		case CtrlMsgId_Event_StationDisconnectFromAP:
-			data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_DISCONNECTED;
-			net_if_dormant_on(data->iface[ESP_HOSTED_STA_IF]);
-			wifi_mgmt_raise_disconnect_result_event(data->iface[ESP_HOSTED_STA_IF], 0);
-			continue;
-		case CtrlMsgId_Event_StationDisconnectFromESPSoftAP: {
-			LOG_INF("Event: Station disconnected from ESPSoftAP");
-			struct wifi_ap_sta_info sta_info = {0};
+static K_THREAD_STACK_DEFINE(bringup_stack, BRINGUP_STACK_SIZE);
+static struct k_thread bringup_thread;
+/* Given once per net_if init; bring-up touches the interfaces only after. */
+static K_SEM_DEFINE(ifaces_ready, 0, ESP_HOSTED_CP_IF_NUM);
+static K_EVENT_DEFINE(bring_up_evt);
 
-			sta_info.link_mode = WIFI_LINK_MODE_UNKNOWN;
-			sta_info.twt_capable = false;
-			sta_info.mac_length = WIFI_MAC_ADDR_LEN;
-			esp_hosted_str_to_mac(
-				ctrl_msg.event_station_disconnect_from_ESP_SoftAP.mac.bytes,
-				sta_info.mac);
-			wifi_mgmt_raise_ap_sta_disconnected_event(data->iface[ESP_HOSTED_SAP_IF],
-								  &sta_info);
-			continue;
-		}
-		default: /* Unhandled events/responses will be queued. */
-			break;
-		}
+static enum esp_hosted_cp_if dev_itf(const struct device *dev)
+{
+	return ((const struct esp_hosted_cfg *)dev->config)->itf;
+}
 
-		/* Queue control message resp/event for further processing. */
-		if (k_msgq_put(&esp_hosted_msgq, &ctrl_msg, K_FOREVER)) {
-			LOG_ERR("Failed to enqueue message");
-			return;
-		}
+/* ── Type mapping ──────────────────────────────────────────────────────── */
 
-		LOG_DBG("pushed msg_type %u msg_id %u", ctrl_msg.msg_type, ctrl_msg.msg_id);
-restart:;
+static enum wifi_security_type auth_to_security(enum esp_hosted_cp_auth auth)
+{
+	switch (auth) {
+	case ESP_HOSTED_CP_AUTH_OPEN:
+		return WIFI_SECURITY_TYPE_NONE;
+	case ESP_HOSTED_CP_AUTH_WEP:
+		return WIFI_SECURITY_TYPE_WEP;
+	case ESP_HOSTED_CP_AUTH_WPA_PSK:
+		return WIFI_SECURITY_TYPE_WPA_PSK;
+	case ESP_HOSTED_CP_AUTH_WPA2_PSK:
+		return WIFI_SECURITY_TYPE_PSK;
+	case ESP_HOSTED_CP_AUTH_WPA_WPA2_PSK:
+	case ESP_HOSTED_CP_AUTH_WPA2_WPA3_PSK:
+		return WIFI_SECURITY_TYPE_WPA_AUTO_PERSONAL;
+	case ESP_HOSTED_CP_AUTH_WPA3_PSK:
+		return WIFI_SECURITY_TYPE_SAE;
+	case ESP_HOSTED_CP_AUTH_WAPI_PSK:
+		return WIFI_SECURITY_TYPE_WAPI;
+	case ESP_HOSTED_CP_AUTH_ENTERPRISE:
+		return WIFI_SECURITY_TYPE_EAP;
+	case ESP_HOSTED_CP_AUTH_DPP:
+		return WIFI_SECURITY_TYPE_DPP;
+	default:
+		return WIFI_SECURITY_TYPE_UNKNOWN;
 	}
 }
 
-static void esp_hosted_init(struct net_if *iface)
+/* Weakest mode a STA accepts, or the mode an AP advertises. */
+static int security_to_auth(enum wifi_security_type sec, enum esp_hosted_cp_auth *auth)
 {
-	const struct device *dev = net_if_get_device(iface);
-	esp_hosted_data_t *data = dev->data;
-	struct ethernet_context *eth_ctx = net_if_l2_data(iface);
-	struct wifi_nm_instance *nm = wifi_nm_get_instance("nm");
-	size_t itf = esp_hosted_get_iface(dev);
-
-	data->iface[itf] = iface;
-	eth_ctx->eth_if_type = L2_ETH_IF_TYPE_WIFI;
-
-	/* Set mac address. */
-	net_if_set_link_addr(iface, data->mac_addr[itf], 6, NET_LINK_ETHERNET);
-
-	/* Configure interface */
-	ethernet_init(iface);
-	net_if_dormant_on(iface);
-	net_if_carrier_on(iface);
-
-	/* Register a managed interface. */
-	wifi_nm_register_mgd_type_iface(
-		nm, itf == ESP_HOSTED_STA_IF ? WIFI_TYPE_STA : WIFI_TYPE_SAP, iface);
+	switch (sec) {
+	case WIFI_SECURITY_TYPE_NONE:
+		*auth = ESP_HOSTED_CP_AUTH_OPEN;
+		return 0;
+	case WIFI_SECURITY_TYPE_WEP:
+		*auth = ESP_HOSTED_CP_AUTH_WEP;
+		return 0;
+	case WIFI_SECURITY_TYPE_WPA_PSK:
+		*auth = ESP_HOSTED_CP_AUTH_WPA_PSK;
+		return 0;
+	case WIFI_SECURITY_TYPE_PSK:
+	case WIFI_SECURITY_TYPE_PSK_SHA256:
+		*auth = ESP_HOSTED_CP_AUTH_WPA2_PSK;
+		return 0;
+	case WIFI_SECURITY_TYPE_SAE: /* also SAE_HNP */
+	case WIFI_SECURITY_TYPE_SAE_H2E:
+	case WIFI_SECURITY_TYPE_SAE_AUTO:
+		*auth = ESP_HOSTED_CP_AUTH_WPA3_PSK;
+		return 0;
+	case WIFI_SECURITY_TYPE_WPA_AUTO_PERSONAL:
+		*auth = ESP_HOSTED_CP_AUTH_WPA2_WPA3_PSK;
+		return 0;
+	case WIFI_SECURITY_TYPE_WAPI:
+		*auth = ESP_HOSTED_CP_AUTH_WAPI_PSK;
+		return 0;
+	default:
+		return -ENOTSUP;
+	}
 }
 
-static int esp_hosted_connect(const struct device *dev, struct wifi_connect_req_params *params)
+static enum wifi_frequency_bands channel_to_band(uint8_t channel)
 {
-	esp_hosted_data_t *data = dev->data;
-	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
-
-	ctrl_msg.req_connect_ap.listen_interval = 0;
-	ctrl_msg.req_connect_ap.is_wpa3_supported = (bool)params->wpa3_ent_mode;
-
-	strncpy(ctrl_msg.req_connect_ap.pwd, params->psk, ESP_HOSTED_MAX_PASS_LEN);
-	strncpy(ctrl_msg.req_connect_ap.ssid, params->ssid, ESP_HOSTED_MAX_SSID_LEN);
-	esp_hosted_mac_to_str(params->bssid, ctrl_msg.req_connect_ap.bssid.bytes);
-
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_ConnectAP, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
-		return -EAGAIN;
-	}
-
-	/* Legacy connect response is synchronous */
-	if (data->fw_version.major1 < 1) {
-		data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_COMPLETED;
-		net_if_dormant_off(data->iface[ESP_HOSTED_STA_IF]);
-		wifi_mgmt_raise_connect_result_event(data->iface[ESP_HOSTED_STA_IF], 0);
-	}
-
-	return 0;
+	return channel > 14 ? WIFI_FREQ_BAND_5_GHZ : WIFI_FREQ_BAND_2_4_GHZ;
 }
 
-static int esp_hosted_disconnect(const struct device *dev)
+static enum wifi_link_mode gen_to_link_mode(uint8_t gen)
 {
-	int ret = 0;
-	esp_hosted_data_t *data = dev->data;
-	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
-	struct net_if *iface = net_if_lookup_by_dev(dev);
-
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_DisconnectAP, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
-		ret = -EIO;
-	}
-
-	wifi_mgmt_raise_disconnect_result_event(iface, ret);
-	data->state[ESP_HOSTED_STA_IF] = WIFI_STATE_DISCONNECTED;
-	return ret;
+	return gen ? (enum wifi_link_mode)gen : WIFI_LINK_MODE_UNKNOWN; /* WIFI_1..WIFI_6 */
 }
 
-static int esp_hosted_ap_enable(const struct device *dev, struct wifi_connect_req_params *params)
+/* ── Co-processor events (esp-hosted event thread) ─────────────────────── */
+
+static void on_sta_connected(void)
 {
-	int ret = 0;
-	esp_hosted_data_t *data = dev->data;
-	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
+	struct esp_hosted_if *sta = &esp_hosted_data.ifs[ESP_HOSTED_CP_STA];
 
-	uint32_t channel = params->channel;
-	Ctrl_WifiSecProt security = esp_hosted_sec_to_prot(params->security);
-
-	if (security == -1) {
-		ret = -ENOTSUP;
-		goto exit;
-	}
-
-	if (params->channel == WIFI_CHANNEL_ANY) {
-		channel = CONFIG_WIFI_ESP_HOSTED_AP_CHANNEL_DEF;
-	}
-
-	ctrl_msg.req_start_softap.chnl = channel;
-	ctrl_msg.req_start_softap.bw = Ctrl_WifiBw_HT40;
-	ctrl_msg.req_start_softap.ssid_hidden = false;
-	ctrl_msg.req_start_softap.sec_prot = security;
-	ctrl_msg.req_start_softap.max_conn = CONFIG_WIFI_ESP_HOSTED_AP_CLIENTS_MAX;
-	strncpy(ctrl_msg.req_start_softap.pwd, params->psk, ESP_HOSTED_MAX_PASS_LEN);
-	strncpy(ctrl_msg.req_start_softap.ssid, params->ssid, ESP_HOSTED_MAX_SSID_LEN);
-
-	/* Start Soft-AP mode. */
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_StartSoftAP, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
-		ret = -EIO;
-	}
-
-exit:
-	if (!ret) {
-		data->state[ESP_HOSTED_SAP_IF] = WIFI_STATE_COMPLETED;
-		net_if_dormant_off(data->iface[ESP_HOSTED_SAP_IF]);
-	}
-
-	wifi_mgmt_raise_ap_enable_result_event(data->iface[ESP_HOSTED_SAP_IF], ret);
-	return ret;
+	sta->state = WIFI_STATE_COMPLETED;
+	net_if_dormant_off(sta->iface);
+	wifi_mgmt_raise_connect_result_event(sta->iface, WIFI_STATUS_CONN_SUCCESS);
 }
 
-static int esp_hosted_ap_disable(const struct device *dev)
+static void on_sta_disconnected(enum esp_hosted_cp_disc why, uint8_t reason)
 {
-	int ret = 0;
-	esp_hosted_data_t *data = dev->data;
-	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
+	struct esp_hosted_data *data = &esp_hosted_data;
+	struct esp_hosted_if *sta = &data->ifs[ESP_HOSTED_CP_STA];
+	enum wifi_iface_state prev = sta->state;
 
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_StopSoftAP, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
-		ret = -EIO;
+	LOG_INF("STA disconnected, reason %u", reason);
+	sta->state = WIFI_STATE_DISCONNECTED;
+	net_if_dormant_on(sta->iface);
+
+	if (prev == WIFI_STATE_COMPLETED || data->disconnecting) {
+		wifi_mgmt_raise_disconnect_result_event(sta->iface,
+							data->disconnecting
+								? WIFI_REASON_DISCONN_USER_REQUEST
+								: WIFI_REASON_DISCONN_UNSPECIFIED);
+	} else if (prev != WIFI_STATE_DISCONNECTED) {
+		/* Never associated: this ends the connect attempt. */
+		wifi_mgmt_raise_connect_result_event(
+			sta->iface, why == ESP_HOSTED_CP_DISC_AP_NOT_FOUND ? WIFI_STATUS_CONN_AP_NOT_FOUND
+				    : why == ESP_HOSTED_CP_DISC_AUTH_FAILED
+					    ? WIFI_STATUS_CONN_WRONG_PASSWORD
+					    : WIFI_STATUS_CONN_FAIL);
+	}
+	data->disconnecting = false;
+}
+
+static void on_scan_done(bool ok, uint16_t count)
+{
+	struct esp_hosted_data *data = &esp_hosted_data;
+	struct net_if *iface = data->ifs[ESP_HOSTED_CP_STA].iface;
+	scan_result_cb_t cb = data->scan_cb;
+	struct esp_hosted_cp_bss *bss = NULL;
+	uint16_t n = MIN(count, CONFIG_WIFI_ESP_HOSTED_SCAN_MAX_APS);
+
+	data->scan_cb = NULL;
+	if (!cb) {
+		return;
 	}
 
-	data->state[ESP_HOSTED_SAP_IF] = WIFI_STATE_DISCONNECTED;
-	wifi_mgmt_raise_ap_disable_result_event(data->iface[ESP_HOSTED_SAP_IF], ret);
-	return ret;
+	if (ok && n) {
+		bss = malloc(n * sizeof(*bss));
+		if (!bss || esp_hosted_cp_scan_results(bss, &n)) {
+			LOG_ERR("could not read %u scan results", n);
+			n = 0;
+		}
+	} else {
+		n = 0;
+	}
+
+	for (uint16_t i = 0; i < n; i++) {
+		struct wifi_scan_result res = {
+			.ssid_length = bss[i].ssid_len,
+			.channel = bss[i].channel,
+			.band = channel_to_band(bss[i].channel),
+			.rssi = bss[i].rssi,
+			.security = auth_to_security(bss[i].auth),
+			.mfp = WIFI_MFP_UNKNOWN,
+			.mac_length = WIFI_MAC_ADDR_LEN,
+		};
+
+		memcpy(res.ssid, bss[i].ssid, bss[i].ssid_len);
+		memcpy(res.mac, bss[i].bssid, WIFI_MAC_ADDR_LEN);
+		cb(iface, 0, &res);
+	}
+	free(bss);
+
+	cb(iface, ok ? 0 : -EIO, NULL); /* end of scan */
+}
+
+static void raise_ap_client(const uint8_t mac[ESP_HOSTED_CP_MAC_LEN], bool joined)
+{
+	struct net_if *iface = esp_hosted_data.ifs[ESP_HOSTED_CP_AP].iface;
+	struct wifi_ap_sta_info info = {
+		.link_mode = WIFI_LINK_MODE_UNKNOWN,
+		.mac_length = WIFI_MAC_ADDR_LEN,
+	};
+
+	memcpy(info.mac, mac, WIFI_MAC_ADDR_LEN);
+	if (joined) {
+		wifi_mgmt_raise_ap_sta_connected_event(iface, &info);
+	} else {
+		wifi_mgmt_raise_ap_sta_disconnected_event(iface, &info);
+	}
+}
+
+static void on_ap_client_joined(const uint8_t mac[ESP_HOSTED_CP_MAC_LEN])
+{
+	raise_ap_client(mac, true);
+}
+
+static void on_ap_client_left(const uint8_t mac[ESP_HOSTED_CP_MAC_LEN])
+{
+	raise_ap_client(mac, false);
+}
+
+static void on_link_lost(void)
+{
+	struct esp_hosted_data *data = &esp_hosted_data;
+
+	if (!data->up) {
+		return; /* during bring-up: the bring-up thread retries */
+	}
+
+	LOG_ERR("co-processor link lost");
+	data->up = false;
+	if (data->ifs[ESP_HOSTED_CP_STA].state != WIFI_STATE_DISCONNECTED) {
+		on_sta_disconnected(ESP_HOSTED_CP_DISC_OTHER, 0);
+	}
+	for (int i = 0; i < ESP_HOSTED_CP_IF_NUM; i++) {
+		data->ifs[i].state = WIFI_STATE_INTERFACE_DISABLED;
+		net_if_carrier_off(data->ifs[i].iface);
+	}
+}
+
+static const struct esp_hosted_cp_events cp_events = {
+	.sta_connected = on_sta_connected,
+	.sta_disconnected = on_sta_disconnected,
+	.scan_done = on_scan_done,
+	.ap_client_joined = on_ap_client_joined,
+	.ap_client_left = on_ap_client_left,
+	.link_lost = on_link_lost,
+};
+
+/* ── Data path ─────────────────────────────────────────────────────────── */
+
+static void on_rx(enum esp_hosted_cp_if itf, const void *frame, size_t len)
+{
+	struct net_if *iface = esp_hosted_data.ifs[itf].iface;
+	struct net_pkt *pkt;
+
+	if (!iface || !net_if_is_up(iface)) {
+		return;
+	}
+
+	pkt = net_pkt_rx_alloc_with_buffer(iface, len, NET_AF_UNSPEC, 0, K_MSEC(100));
+	if (!pkt) {
+		LOG_WRN("RX drop: no net_pkt for %zu B", len);
+		goto err;
+	}
+	if (net_pkt_write(pkt, frame, len) < 0 || net_recv_data(iface, pkt) < 0) {
+		net_pkt_unref(pkt);
+		goto err;
+	}
+#if defined(CONFIG_NET_STATISTICS_WIFI)
+	esp_hosted_data.stats.pkts.rx++;
+	esp_hosted_data.stats.bytes.received += len;
+#endif
+	return;
+
+err:
+#if defined(CONFIG_NET_STATISTICS_WIFI)
+	esp_hosted_data.stats.errors.rx++;
+#endif
+	return;
 }
 
 static int esp_hosted_send(const struct device *dev, struct net_pkt *pkt)
 {
-	esp_frame_t frame = {0};
-	size_t pkt_len = net_pkt_get_len(pkt);
-	size_t itf = esp_hosted_get_iface(dev);
-#if defined(CONFIG_NET_STATISTICS_WIFI)
-	esp_hosted_data_t *data = dev->data;
-#endif
+	struct esp_hosted_data *data = &esp_hosted_data;
+	size_t len = net_pkt_get_len(pkt);
+	int ret;
 
-	if (pkt_len > ESP_FRAME_MAX_PAYLOAD) {
-		LOG_ERR("packet length > SPI buf length");
-		return -ENOMEM;
+	if (!data->up) {
+		return -ENETDOWN;
+	}
+	if (len > sizeof(data->tx_buf)) {
+		return -EMSGSIZE;
 	}
 
-	/* Create frame. */
-	frame.if_type = itf;
-	frame.len = pkt_len;
-	frame.offset = ESP_FRAME_HEADER_SIZE;
-
-	/* Copy frame payload. */
-	if (net_pkt_read(pkt, frame.payload, pkt_len) < 0) {
-		LOG_ERR("net_pkt_read failed");
-		return -EIO;
+	k_mutex_lock(&data->tx_lock, K_FOREVER);
+	ret = net_pkt_read(pkt, data->tx_buf, len);
+	if (ret == 0) {
+		ret = esp_hosted_cp_tx(dev_itf(dev), data->tx_buf, len);
 	}
-
-	/* Update frame checksum and send the frame. */
-	frame.checksum = esp_hosted_frame_checksum(&frame);
-	if (esp_hosted_hal_sdio_transfer(dev, &frame, NULL, ESP_FRAME_SIZE_ROUND(frame))) {
-		LOG_ERR("spi_transfer failed");
-		return -EIO;
-	}
+	k_mutex_unlock(&data->tx_lock);
 
 #if defined(CONFIG_NET_STATISTICS_WIFI)
-	data->stats.pkts.tx++;
-	data->stats.bytes.sent += pkt_len;
-#endif
-
-	LOG_DBG("send eth frame size: %d", pkt_len);
-	return 0;
-}
-
-static int esp_hosted_recv(struct net_if *iface, void *buf, size_t len)
-{
-	int ret = 0;
-	struct net_pkt *pkt = NULL;
-#if defined(CONFIG_NET_STATISTICS_WIFI)
-	const struct device *dev = net_if_get_device(iface);
-	esp_hosted_data_t *data = dev->data;
-#endif
-
-	if (!iface || !net_if_flag_is_set(iface, NET_IF_UP)) {
-		return 0;
+	if (ret) {
+		data->stats.errors.tx++;
+	} else {
+		data->stats.pkts.tx++;
+		data->stats.bytes.sent += len;
 	}
-
-	pkt = net_pkt_rx_alloc_with_buffer(iface, len, NET_AF_UNSPEC, 0, K_MSEC(1000));
-	if (pkt == NULL) {
-		LOG_ERR("Failed to allocate net buffer");
-		return -ENOMEM;
-	}
-
-	if (net_pkt_write(pkt, buf, len) < 0) {
-		ret = -EIO;
-		LOG_ERR("Failed to write to net buffer");
-		goto error;
-	}
-
-	if (net_recv_data(iface, pkt) < 0) {
-		ret = -EIO;
-		LOG_ERR("Failed to push received data");
-		goto error;
-	}
-
-#if defined(CONFIG_NET_STATISTICS_WIFI)
-	data->stats.pkts.rx++;
-	data->stats.bytes.received += len;
-#endif
-
-	LOG_DBG("recv eth frame size: %d", len);
-	return 0;
-
-error:
-	net_pkt_unref(pkt);
-#if defined(CONFIG_NET_STATISTICS_WIFI)
-	data->stats.errors.rx++;
 #endif
 	return ret;
 }
 
-#if defined(CONFIG_NET_STATISTICS_WIFI)
-static int esp_hosted_stats(const struct device *dev, struct net_stats_wifi *stats)
-{
-	esp_hosted_data_t *data = dev->data;
+/* ── Bring-up ──────────────────────────────────────────────────────────── */
 
-	stats->bytes.received = data->stats.bytes.received;
-	stats->bytes.sent = data->stats.bytes.sent;
-	stats->pkts.rx = data->stats.pkts.rx;
-	stats->pkts.tx = data->stats.pkts.tx;
-	stats->errors.rx = data->stats.errors.rx;
-	stats->errors.tx = data->stats.errors.tx;
-	stats->broadcast.rx = data->stats.broadcast.rx;
-	stats->broadcast.tx = data->stats.broadcast.tx;
-	stats->multicast.rx = data->stats.multicast.rx;
-	stats->multicast.tx = data->stats.multicast.tx;
-	stats->sta_mgmt.beacons_rx = data->stats.sta_mgmt.beacons_rx;
-	stats->sta_mgmt.beacons_miss = data->stats.sta_mgmt.beacons_miss;
-	return 0;
+static void bringup(void *p1, void *p2, void *p3)
+{
+	struct esp_hosted_data *data = p1;
+	struct esp_hosted_if *sta = &data->ifs[ESP_HOSTED_CP_STA];
+	struct esp_hosted_if *ap = &data->ifs[ESP_HOSTED_CP_AP];
+	int ret = -EIO;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	for (int attempt = 1; attempt <= BRINGUP_ATTEMPTS; attempt++) {
+		ret = esp_hosted_cp_start(sta->mac, ap->mac);
+		if (ret == 0) {
+			break;
+		}
+		esp_hosted_cp_stop();
+		k_msleep(BRINGUP_BACKOFF_MS);
+	}
+	if (ret) {
+		LOG_ERR("co-processor unavailable after %d attempts", BRINGUP_ATTEMPTS);
+		k_event_post(&bring_up_evt, BRINGUP_DONE);
+		return;
+	}
+
+	for (int i = 0; i < ESP_HOSTED_CP_IF_NUM; i++) {
+		k_sem_take(&ifaces_ready, K_FOREVER);
+	}
+
+	data->up = true;
+	for (int i = 0; i < ESP_HOSTED_CP_IF_NUM; i++) {
+		struct esp_hosted_if *eif = &data->ifs[i];
+
+		net_if_set_link_addr(eif->iface, eif->mac, WIFI_MAC_ADDR_LEN, NET_LINK_ETHERNET);
+		eif->state = WIFI_STATE_DISCONNECTED;
+		net_if_carrier_on(eif->iface);
+		net_if_up(eif->iface);
+	}
+	LOG_INF("co-processor ready, STA MAC %02x:%02x:%02x:%02x:%02x:%02x", sta->mac[0],
+		sta->mac[1], sta->mac[2], sta->mac[3], sta->mac[4], sta->mac[5]);
+	k_event_post(&bring_up_evt, BRINGUP_DONE);
 }
-#endif
 
-static int esp_hosted_status(const struct device *dev, struct wifi_iface_status *status)
+/* ── net_if / wifi_mgmt API ────────────────────────────────────────────── */
+
+static void esp_hosted_iface_init(struct net_if *iface)
 {
-	esp_hosted_data_t *data = dev->data;
-	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
-	size_t itf = esp_hosted_get_iface(dev);
+	const struct device *dev = net_if_get_device(iface);
+	enum esp_hosted_cp_if itf = dev_itf(dev);
+	struct esp_hosted_if *eif = &esp_hosted_data.ifs[itf];
+	struct ethernet_context *eth_ctx = net_if_l2_data(iface);
 
-	status->state = data->state[itf];
-	status->band = WIFI_FREQ_BAND_2_4_GHZ;
-	status->link_mode = WIFI_LINK_MODE_UNKNOWN;
-	status->wpa3_ent_type = WIFI_WPA3_ENTERPRISE_NA;
-	status->mfp = WIFI_MFP_DISABLE;
-	status->iface_mode = (itf == ESP_HOSTED_STA_IF) ? WIFI_MODE_INFRA : WIFI_MODE_AP;
+	eif->iface = iface;
+	eif->state = WIFI_STATE_INTERFACE_DISABLED;
+	eth_ctx->eth_if_type = L2_ETH_IF_TYPE_WIFI;
+	ethernet_init(iface);
 
-	if (status->state == WIFI_STATE_DISCONNECTED) {
-		return 0;
+	/* Down until the co-processor is up and has supplied the MAC. */
+	net_if_flag_set(iface, NET_IF_NO_AUTO_START);
+	net_if_dormant_on(iface);
+	net_if_carrier_off(iface);
+
+	wifi_nm_register_mgd_type_iface(wifi_nm_get_instance("esp_hosted_nm"),
+					itf == ESP_HOSTED_CP_STA ? WIFI_TYPE_STA : WIFI_TYPE_SAP,
+					iface);
+	k_sem_give(&ifaces_ready);
+}
+
+static int esp_hosted_connect(const struct device *dev, struct wifi_connect_req_params *params)
+{
+	struct esp_hosted_data *data = &esp_hosted_data;
+	struct esp_hosted_cp_sta_params p = {
+		.ssid = params->ssid,
+		.ssid_len = params->ssid_length,
+		.pwd = params->psk,
+		.pwd_len = params->psk_length,
+		.channel = params->channel == WIFI_CHANNEL_ANY ? 0 : params->channel,
+		.pmf_capable = params->mfp != WIFI_MFP_DISABLE,
+		.pmf_required = params->mfp == WIFI_MFP_REQUIRED,
+	};
+	int ret;
+
+	ARG_UNUSED(dev);
+
+	/* Connect is often requested at boot, before bring-up (co-processor
+	 * reset + SDIO init, a few seconds) is done: wait for it rather than
+	 * fail a request the caller will not retry.
+	 */
+	if (!data->up) {
+		k_event_wait(&bring_up_evt, BRINGUP_DONE, false, K_MSEC(CONNECT_WAIT_MS));
+	}
+	if (!data->up) {
+		return -EAGAIN;
+	}
+	if (security_to_auth(params->security, &p.min_auth)) {
+		return -ENOTSUP;
+	}
+	if (params->sae_password && params->sae_password_length) {
+		p.pwd = params->sae_password;
+		p.pwd_len = params->sae_password_length;
+	}
+	if (!net_eth_is_addr_unspecified((struct net_eth_addr *)params->bssid)) {
+		p.bssid = params->bssid;
 	}
 
-	if (esp_hosted_ctrl(dev,
-			    (itf == ESP_HOSTED_STA_IF) ? CtrlMsgId_Req_GetAPConfig
-						       : CtrlMsgId_Req_GetSoftAPConfig,
-			    &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
-		return -EIO;
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret = esp_hosted_cp_sta_connect(&p);
+	if (ret == 0) {
+		/* The outcome arrives as a connected or disconnected event. */
+		data->ifs[ESP_HOSTED_CP_STA].state = WIFI_STATE_ASSOCIATING;
+		data->disconnecting = false;
+	}
+	k_mutex_unlock(&data->lock);
+	return ret;
+}
+
+static int esp_hosted_disconnect(const struct device *dev)
+{
+	struct esp_hosted_data *data = &esp_hosted_data;
+	int ret;
+
+	ARG_UNUSED(dev);
+
+	if (!data->up) {
+		return -EAGAIN;
+	}
+	if (data->ifs[ESP_HOSTED_CP_STA].state == WIFI_STATE_DISCONNECTED) {
+		return -EALREADY;
 	}
 
-	if (itf == ESP_HOSTED_STA_IF) {
-		status->security = esp_hosted_prot_to_sec(ctrl_msg.resp_get_ap_config.sec_prot);
-		status->channel = ctrl_msg.resp_get_ap_config.chnl;
-		status->rssi = ctrl_msg.resp_get_ap_config.rssi;
-		status->ssid_len = MIN(ctrl_msg.resp_get_ap_config.ssid.size, WIFI_SSID_MAX_LEN);
-		memcpy(status->ssid, ctrl_msg.resp_get_ap_config.ssid.bytes, status->ssid_len);
-		esp_hosted_str_to_mac(ctrl_msg.resp_get_ap_config.bssid.bytes, status->bssid);
-	} else {
-		status->security = esp_hosted_prot_to_sec(ctrl_msg.resp_get_softap_config.sec_prot);
-		status->channel = ctrl_msg.resp_get_softap_config.chnl;
-		status->ssid_len =
-			MIN(ctrl_msg.resp_get_softap_config.ssid.size, WIFI_SSID_MAX_LEN);
-		memcpy(status->ssid, ctrl_msg.resp_get_softap_config.ssid.bytes, status->ssid_len);
-		memcpy(status->bssid, data->mac_addr[ESP_HOSTED_SAP_IF], ESP_HOSTED_MAC_ADDR_LEN);
+	k_mutex_lock(&data->lock, K_FOREVER);
+	data->disconnecting = true;
+	ret = esp_hosted_cp_sta_disconnect();
+	if (ret) {
+		data->disconnecting = false;
 	}
-	return 0;
+	k_mutex_unlock(&data->lock);
+	return ret;
 }
 
 static int esp_hosted_scan(const struct device *dev, struct wifi_scan_params *params,
 			   scan_result_cb_t cb)
 {
-	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
-	struct net_if *iface = net_if_lookup_by_dev(dev);
+	struct esp_hosted_data *data = &esp_hosted_data;
+	struct esp_hosted_cp_scan_params p = {0};
+	int ret;
 
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_GetAPScanList, &ctrl_msg, ESP_HOSTED_SCAN_TIMEOUT)) {
-		return -ETIMEDOUT;
+	ARG_UNUSED(dev);
+
+	if (!data->up) {
+		return -EAGAIN;
+	}
+	if (data->scan_cb) {
+		return -EINPROGRESS;
 	}
 
-	size_t ap_count = ctrl_msg.resp_scan_ap_list.count;
-	ScanResult *ap_list = ctrl_msg.resp_scan_ap_list.entries;
-
-	for (size_t i = 0; i < ap_count; i++) {
-		struct wifi_scan_result result = {0};
-
-		result.rssi = ap_list[i].rssi;
-		result.channel = ap_list[i].chnl;
-		result.security = esp_hosted_prot_to_sec(ap_list[i].sec_prot);
-
-		if (ap_list[i].ssid.size) {
-			result.ssid_length = MIN(ap_list[i].ssid.size, ESP_HOSTED_MAX_SSID_LEN);
-			memcpy(result.ssid, ap_list[i].ssid.bytes, result.ssid_length);
+	if (params) {
+		p.passive = params->scan_type == WIFI_SCAN_TYPE_PASSIVE;
+		p.dwell_active_ms = params->dwell_time_active;
+		p.dwell_passive_ms = params->dwell_time_passive;
+		if (params->ssids[0] && params->ssids[0][0]) {
+			p.ssid = params->ssids[0];
 		}
+		for (int i = 0; i < WIFI_MGMT_SCAN_CHAN_MAX_MANUAL; i++) {
+			const struct wifi_band_channel *bc = &params->band_chan[i];
 
-		if (ap_list[i].bssid.size) {
-			result.mac_length = MIN(ap_list[i].bssid.size, ESP_HOSTED_MAC_ADDR_LEN);
-			esp_hosted_str_to_mac(ap_list[i].bssid.bytes, result.mac);
+			if (!bc->channel) {
+				break;
+			}
+			if (bc->band == WIFI_FREQ_BAND_2_4_GHZ && bc->channel <= 14) {
+				p.channels_2g |= BIT(bc->channel);
+			}
 		}
-
-		cb(iface, 0, &result);
-		k_yield();
 	}
 
-	/* End of scan */
-	cb(iface, 0, NULL);
+	k_mutex_lock(&data->lock, K_FOREVER);
+	data->scan_cb = cb;
+	ret = esp_hosted_cp_scan(&p);
+	if (ret) {
+		data->scan_cb = NULL;
+	}
+	k_mutex_unlock(&data->lock);
+	return ret;
+}
 
-	/* Entries are dynamically allocated. */
-	pb_release(CtrlMsg_fields, &ctrl_msg);
+static int esp_hosted_ap_enable(const struct device *dev, struct wifi_connect_req_params *params)
+{
+	struct esp_hosted_data *data = &esp_hosted_data;
+	struct esp_hosted_if *ap = &data->ifs[ESP_HOSTED_CP_AP];
+	struct esp_hosted_cp_ap_params p = {
+		.ssid = params->ssid,
+		.ssid_len = params->ssid_length,
+		.pwd = params->psk,
+		.pwd_len = params->psk_length,
+		.channel = params->channel == WIFI_CHANNEL_ANY ? CONFIG_WIFI_ESP_HOSTED_AP_CHANNEL_DEF
+							       : params->channel,
+		.max_clients = CONFIG_WIFI_ESP_HOSTED_AP_CLIENTS_MAX,
+		.hidden = params->ignore_broadcast_ssid,
+		.pmf_capable = params->mfp != WIFI_MFP_DISABLE,
+		.pmf_required = params->mfp == WIFI_MFP_REQUIRED,
+	};
+	int ret;
+
+	ARG_UNUSED(dev);
+
+	if (!data->up) {
+		return -EAGAIN;
+	}
+	if (security_to_auth(params->security, &p.auth)) {
+		return -ENOTSUP;
+	}
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret = esp_hosted_cp_ap_start(&p);
+	if (ret == 0) {
+		ap->state = WIFI_STATE_COMPLETED;
+		net_if_dormant_off(ap->iface);
+	}
+	k_mutex_unlock(&data->lock);
+
+	wifi_mgmt_raise_ap_enable_result_event(ap->iface,
+					       ret ? WIFI_STATUS_AP_FAIL : WIFI_STATUS_AP_SUCCESS);
+	return ret;
+}
+
+static int esp_hosted_ap_disable(const struct device *dev)
+{
+	struct esp_hosted_data *data = &esp_hosted_data;
+	struct esp_hosted_if *ap = &data->ifs[ESP_HOSTED_CP_AP];
+	int ret;
+
+	ARG_UNUSED(dev);
+
+	if (!data->up) {
+		return -EAGAIN;
+	}
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret = esp_hosted_cp_ap_stop();
+	ap->state = WIFI_STATE_DISCONNECTED;
+	net_if_dormant_on(ap->iface);
+	k_mutex_unlock(&data->lock);
+
+	wifi_mgmt_raise_ap_disable_result_event(ap->iface,
+						ret ? WIFI_STATUS_AP_FAIL : WIFI_STATUS_AP_SUCCESS);
+	return ret;
+}
+
+static int esp_hosted_iface_status(const struct device *dev, struct wifi_iface_status *status)
+{
+	enum esp_hosted_cp_if itf = dev_itf(dev);
+	struct esp_hosted_if *eif = &esp_hosted_data.ifs[itf];
+	struct esp_hosted_cp_bss bss;
+	int ret;
+
+	status->state = eif->state;
+	status->iface_mode = itf == ESP_HOSTED_CP_STA ? WIFI_MODE_INFRA : WIFI_MODE_AP;
+	status->link_mode = WIFI_LINK_MODE_UNKNOWN;
+	status->wpa3_ent_type = WIFI_WPA3_ENTERPRISE_NA;
+	status->mfp = WIFI_MFP_UNKNOWN;
+
+	if (eif->state != WIFI_STATE_COMPLETED) {
+		return 0;
+	}
+
+	ret = itf == ESP_HOSTED_CP_STA ? esp_hosted_cp_sta_bss(&bss) : esp_hosted_cp_ap_bss(&bss);
+	if (ret) {
+		return ret;
+	}
+	if (itf == ESP_HOSTED_CP_AP) {
+		memcpy(bss.bssid, eif->mac, WIFI_MAC_ADDR_LEN);
+	}
+
+	status->ssid_len = MIN(bss.ssid_len, WIFI_SSID_MAX_LEN);
+	memcpy(status->ssid, bss.ssid, status->ssid_len);
+	memcpy(status->bssid, bss.bssid, WIFI_MAC_ADDR_LEN);
+	status->channel = bss.channel;
+	status->band = channel_to_band(bss.channel);
+	status->rssi = bss.rssi;
+	status->security = auth_to_security(bss.auth);
+	status->link_mode = gen_to_link_mode(bss.wifi_gen);
 	return 0;
 }
 
+#if defined(CONFIG_NET_STATISTICS_WIFI)
+static int esp_hosted_stats(const struct device *dev, struct net_stats_wifi *stats)
+{
+	ARG_UNUSED(dev);
+	*stats = esp_hosted_data.stats;
+	return 0;
+}
+#endif
+
+/* ── Device init ───────────────────────────────────────────────────────── */
+
 static int esp_hosted_dev_init(const struct device *dev)
 {
-	esp_hosted_data_t *data = dev->data;
+	struct esp_hosted_data *data = &esp_hosted_data;
+	int ret;
 
-	/* Pins config and SPI init. */
-	if(esp_hosted_hal_init(dev) != 0) {
+	ARG_UNUSED(dev);
 
-		LOG_ERR("Failed to initialize HAL");
-		return -EAGAIN;
+	k_mutex_init(&data->lock);
+	k_mutex_init(&data->tx_lock);
+
+	ret = eh_zephyr_port_hw_init();
+	if (!ret) {
+		ret = esp_hosted_cp_init(&cp_events, on_rx);
+	}
+	if (ret) {
+		return ret;
 	}
 
-	/* Initialize semaphores. */
-	if (k_sem_init(&data->bus_sem, 1, 1)) {
-		LOG_ERR("k_sem_init() failed");
-		return -EINVAL;
-	}
-
-	data->tid = k_thread_create(&esp_hosted_event_thread, esp_hosted_event_stack,
-				    K_THREAD_STACK_SIZEOF(esp_hosted_event_stack),
-				    (k_thread_entry_t)esp_hosted_event_task, (void *)dev, NULL,
-				    NULL, CONFIG_WIFI_ESP_HOSTED_EVENT_TASK_PRIORITY,
-				    K_INHERIT_PERMS, K_NO_WAIT);
-
-	if (!data->tid) {
-		LOG_ERR("ERROR spawning event processing thread");
-		return -EAGAIN;
-	}
-
-	/* Wait for an ESPInit control event. */
-	CtrlMsg ctrl_msg = CtrlMsg_init_zero;
-
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Event_ESPInit, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
-		return -EIO;
-	}
-
-	/* Read firmware version */
-	ctrl_msg = (CtrlMsg)CtrlMsg_init_zero;
-	CtrlMsg_Resp_GetFwVersion *fw = &ctrl_msg.resp_get_fw_version;
-
-	if (esp_hosted_ctrl(dev, CtrlMsgId_Req_GetFwVersion, &ctrl_msg, ESP_HOSTED_SYNC_TIMEOUT)) {
-		LOG_INF("legacy firmware detected\n");
-	} else {
-		data->fw_version.major1 = fw->major1;
-		data->fw_version.major2 = fw->major2;
-		data->fw_version.minor = fw->minor;
-		data->fw_version.rev_patch1 = fw->rev_patch1;
-		data->fw_version.rev_patch2 = fw->rev_patch2;
-	}
-
-	LOG_INF("firmware version: v%u.%u.%u.%u.%u", fw->major1, fw->major2, fw->minor,
-		fw->rev_patch1, fw->rev_patch2);
-
-	/* Set MAC addresses. */
-	for (size_t i = 0; i < 2; i++) {
-		ctrl_msg.req_get_mac_address.mode = i + 1;
-		if (esp_hosted_ctrl(dev, CtrlMsgId_Req_GetMacAddress, &ctrl_msg,
-				    ESP_HOSTED_SYNC_TIMEOUT)) {
-			return -EIO;
-		}
-		esp_hosted_str_to_mac(ctrl_msg.resp_get_mac_address.mac.bytes, data->mac_addr[i]);
-
-	}
+	k_thread_create(&bringup_thread, bringup_stack, K_THREAD_STACK_SIZEOF(bringup_stack),
+			bringup, data, NULL, NULL, CONFIG_WIFI_ESP_HOSTED_THREAD_PRIORITY, 0,
+			K_NO_WAIT);
+	k_thread_name_set(&bringup_thread, "esp_hosted_up");
 	return 0;
 }
 
@@ -667,25 +676,25 @@ static const struct wifi_mgmt_ops esp_hosted_mgmt = {
 	.disconnect = esp_hosted_disconnect,
 	.ap_enable = esp_hosted_ap_enable,
 	.ap_disable = esp_hosted_ap_disable,
+	.iface_status = esp_hosted_iface_status,
 #if defined(CONFIG_NET_STATISTICS_WIFI)
 	.get_stats = esp_hosted_stats,
 #endif
-	.iface_status = esp_hosted_status,
 };
 
 static const struct net_wifi_mgmt_offload esp_hosted_api = {
-	.wifi_iface.iface_api.init = esp_hosted_init,
+	.wifi_iface.iface_api.init = esp_hosted_iface_init,
 	.wifi_iface.send = esp_hosted_send,
 	.wifi_mgmt_api = &esp_hosted_mgmt,
 };
 
-NET_DEVICE_INIT_INSTANCE(0, "sta_if", 0, esp_hosted_dev_init, NULL, &esp_hosted_data,
-			 &esp_hosted_config, CONFIG_WIFI_INIT_PRIORITY, &esp_hosted_api,
+NET_DEVICE_INIT_INSTANCE(esp_hosted_sta, "sta_if", 0, esp_hosted_dev_init, NULL,
+			 &esp_hosted_data, &sta_cfg, CONFIG_WIFI_INIT_PRIORITY, &esp_hosted_api,
 			 ETHERNET_L2, NET_L2_GET_CTX_TYPE(ETHERNET_L2), NET_ETH_MTU);
 
-NET_DEVICE_INIT_INSTANCE(1, "sap_if", 1, NULL, NULL, &esp_hosted_data, &esp_hosted_config,
+NET_DEVICE_INIT_INSTANCE(esp_hosted_ap, "sap_if", 1, NULL, NULL, &esp_hosted_data, &ap_cfg,
 			 CONFIG_WIFI_INIT_PRIORITY, &esp_hosted_api, ETHERNET_L2,
 			 NET_L2_GET_CTX_TYPE(ETHERNET_L2), NET_ETH_MTU);
 
-DEFINE_WIFI_NM_INSTANCE(nm, &esp_hosted_mgmt);
-CONNECTIVITY_WIFI_MGMT_BIND(Z_DEVICE_DT_DEV_ID(DT_DRV_INST(0)));
+DEFINE_WIFI_NM_INSTANCE(esp_hosted_nm, &esp_hosted_mgmt);
+CONNECTIVITY_WIFI_MGMT_BIND(esp_hosted_sta);

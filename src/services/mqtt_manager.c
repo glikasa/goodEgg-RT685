@@ -22,9 +22,9 @@ LOG_MODULE_REGISTER(mqtt_mgr, CONFIG_NETWORK_MANAGER_LOG_LEVEL);
 #define FDS_EVENT 1
 #define FDS_COUNT 2
 
-#define CONFIG_MQTT_BROKER_ADDRESS  "102.37.8.6" //"54.36.178.49"
+#define CONFIG_MQTT_BROKER_ADDRESS  "broker.emqx.io" //"102.37.8.6"
 
-#define CONFIG_MQTT_BROKER_PORT    8080 //1883
+#define CONFIG_MQTT_BROKER_PORT    1883 //8080
 
 #ifndef CONFIG_MQTT_CLIENT_ID
 #define CONFIG_MQTT_CLIENT_ID "goodEgg_client"
@@ -194,7 +194,7 @@ static void state_connecting(mqtt_context_t *ctx, mqtt_event_t evt, void *data);
 static void state_connected(mqtt_context_t *ctx, mqtt_event_t evt, void *data);
 static void state_backoff(mqtt_context_t *ctx, mqtt_event_t evt, void *data);
 
-static void mqtt_client_configuration_init(struct mqtt_mgr_ctx *ctx);
+static int mqtt_client_configuration_init(struct mqtt_mgr_ctx *ctx);
 static void mqtt_force_reconnect(struct mqtt_mgr_ctx *ctx);
 
 inline static int mqtt_event_push(mqtt_event_t event) {
@@ -443,8 +443,10 @@ static void state_idle(mqtt_context_t *ctx, mqtt_event_t evt, void *data) {
     } else {
       /* Assume external network manager API integration here */
       // network_manager_acquire(NETWORK_CLIENT_MQTT);
-      mqtt_client_configuration_init(ctx);
-      int err = mqtt_connect(&ctx->client);
+      int err = mqtt_client_configuration_init(ctx);
+      if (!err) {
+        err = mqtt_connect(&ctx->client);
+      }
       if(err) {
 
         calculate_next_backoff(ctx);
@@ -472,8 +474,10 @@ static void state_waiting_network(mqtt_context_t *ctx, mqtt_event_t evt,
   case MQTT_EVT_TRANSPORT_CHANGED:
     if (k_msgq_num_used_get(&pub_msgq) > 0) {
 
-      mqtt_client_configuration_init(ctx);
-      int err = mqtt_connect(&ctx->client);
+      int err = mqtt_client_configuration_init(ctx);
+      if (!err) {
+        err = mqtt_connect(&ctx->client);
+      }
       if (err) {
 
         LOG_INF("MQTT: Mqtt connect request failed %d", err);
@@ -660,22 +664,28 @@ int mqtt_manager_publish(const char *topic, const uint8_t *payload, size_t len,
   return mqtt_event_push(MQTT_EVT_CMD_PUBLISH);
 }
 
-static void mqtt_client_configuration_init(struct mqtt_mgr_ctx *ctx) {
+static int mqtt_client_configuration_init(struct mqtt_mgr_ctx *ctx) {
 
   mqtt_client_init(&ctx->client);
 
-  /*Configure the broker network address (IPv4) */
-  struct sockaddr_in *broker4 = (struct sockaddr_in *)&ctx->broker;
-  broker4->sin_family = AF_INET;
-  broker4->sin_port = htons(CONFIG_MQTT_BROKER_PORT);
-
-  /* Convert string IP address from Kconfig to binary representation */
-  int err =
-      zsock_inet_pton(AF_INET, CONFIG_MQTT_BROKER_ADDRESS, &broker4->sin_addr);
-  if (err != 1) {
-    LOG_ERR("Failed to parse broker IP address: %s",
-            CONFIG_MQTT_BROKER_ADDRESS);
+  /* Resolve the broker hostname (IPv4). Done on every (re)connect so a
+   * changed DNS record or a transport switch picks up a fresh address. */
+  struct zsock_addrinfo hints = {
+      .ai_family = AF_INET,
+      .ai_socktype = SOCK_STREAM,
+  };
+  struct zsock_addrinfo *res = NULL;
+  int err = zsock_getaddrinfo(CONFIG_MQTT_BROKER_ADDRESS, NULL, &hints, &res);
+  if (err != 0) {
+    LOG_ERR("MQTT broker DNS lookup failed for %s: %d",
+            CONFIG_MQTT_BROKER_ADDRESS, err);
+    return -EHOSTUNREACH;
   }
+
+  struct sockaddr_in *broker4 = (struct sockaddr_in *)&ctx->broker;
+  memcpy(broker4, net_sin(res->ai_addr), sizeof(*broker4));
+  broker4->sin_port = htons(CONFIG_MQTT_BROKER_PORT);
+  zsock_freeaddrinfo(res);
 
   ctx->client.broker = &ctx->broker;
 
@@ -696,6 +706,7 @@ static void mqtt_client_configuration_init(struct mqtt_mgr_ctx *ctx) {
   // Transport configuration
   ctx->client.transport.type = MQTT_TRANSPORT_NON_SECURE;
   ctx->client.transport.if_name = network_get_active_iface_name();
+  return 0;
 }
 
 /**
@@ -732,9 +743,10 @@ static void mqtt_force_reconnect(struct mqtt_mgr_ctx *ctx) {
   ctx->client.evt_cb = NULL;
   mqtt_abort(&ctx->client);
 
-  mqtt_client_configuration_init(ctx);
-
-  int err = mqtt_connect(&ctx->client);
+  int err = mqtt_client_configuration_init(ctx);
+  if (!err) {
+    err = mqtt_connect(&ctx->client);
+  }
   if(err) {
 
     LOG_WRN("MQTT: reconnect on new transport failed: %d", err);

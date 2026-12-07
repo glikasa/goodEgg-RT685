@@ -1,0 +1,29 @@
+# esp-hosted-mcu host configuration for the Zephyr port.
+#
+# Fed to esp-hosted-mcu's own Kconfig tree by gen_sdkconfig.py at CMake
+# configure time; the result is <build>/esp_hosted/sdkconfig.h. Settings that
+# depend on Zephyr Kconfig (co-processor chip, log level) are appended by
+# CMakeLists.txt.
+
+CONFIG_ESP_HOSTED=y
+CONFIG_ESP_HOSTED_HOST=y
+CONFIG_ESP_HOSTED_HOST_TYPE_MCU=y
+CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y
+
+CONFIG_ESP_HOSTED_HOST_FEAT_RPC=y
+CONFIG_ESP_HOSTED_HOST_FEAT_RPC_EXT_V2=y
+CONFIG_ESP_HOSTED_HOST_FEAT_SYSTEM=y
+CONFIG_ESP_HOSTED_HOST_FEAT_WIFI=y
+
+# Wi-Fi 6 target wake time (defaults on for HE co-processors such as the
+# ESP32-C6). The Zephyr driver does not expose TWT, so leave it out; enabling
+# it here is enough for CMakeLists.txt to compile it.
+# CONFIG_ESP_HOSTED_HOST_FEAT_WIFI_EXT_ITWT is not set
+
+# The Zephyr driver brings the stack up from its own thread; the upstream
+# __attribute__((constructor)) runs before the kernel and must stay off.
+# CONFIG_ESP_HOSTED_AUTO_CALL_INIT_BEFORE_APP_MAIN is not set
+
+# Do not reboot the whole MCU when the Wi-Fi link fails; the application
+# decides (it can fall back to LTE).
+# CONFIG_ESP_HOSTED_HOST_TRANSPORT_RESTART_ON_FAILURE is not set

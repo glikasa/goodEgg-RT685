@@ -1,0 +1,3 @@
+[submodule "modules/esp_hosted/esp-hosted-mcu"]
+	path = modules/esp_hosted/esp-hosted-mcu
+	url = https://github.com/espressif/esp-hosted-mcu.git

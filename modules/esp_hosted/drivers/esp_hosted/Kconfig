@@ -1,37 +1,115 @@
-# ESP Hosted WiFi driver options
+# ESP-Hosted (esp-hosted-mcu) Wi-Fi offload driver over SDIO
 
-# Copyright (c) 2025 Arduino SA
 # SPDX-License-Identifier: Apache-2.0
 
 menuconfig WIFI_ESP_HOSTED_SDIO
-	bool "ESP_HOSTED driver(SDIO support)"
+	bool "ESP-Hosted Wi-Fi driver (esp-hosted-mcu, SDIO)"
 	depends on DT_HAS_ESPRESSIF_ESP_HOSTED_SDIO_ENABLED
 	default y
 	select GPIO
+	select SDHC
+	select SDIO_STACK
 	select WIFI_OFFLOAD
 	select WIFI_NM
-	select NANOPB
-	select NANOPB_ENABLE_MALLOC
 	select NET_L2_ETHERNET
 	select NET_L2_WIFI_MGMT
 	select WIFI_USE_NATIVE_NETWORKING
+	select EVENTS
+	help
+	  Wi-Fi through an ESP32 co-processor running esp-hosted-mcu firmware
+	  (RPC V2). The upstream host stack in esp-hosted-mcu/ is compiled
+	  unmodified on top of a Zephyr port layer (port/); this driver binds
+	  it to Zephyr's net_if and wifi_mgmt APIs.
 
 if WIFI_ESP_HOSTED_SDIO
 
-config WIFI_ESP_HOSTED_DEBUG
-	bool "Extra debugging messages"
+choice WIFI_ESP_HOSTED_CP_TARGET
+	prompt "Co-processor chip"
+	default WIFI_ESP_HOSTED_CP_ESP32
+	help
+	  Chip running the esp-hosted-mcu co-processor firmware. Selects the
+	  SDIO slave register layout and RPC feature set. Only SDIO-capable
+	  co-processors are listed.
 
-config WIFI_ESP_HOSTED_EVENT_TASK_PRIORITY
-	int "Event task priority"
-	default 4
+config WIFI_ESP_HOSTED_CP_ESP32
+	bool "ESP32"
 
-config WIFI_ESP_HOSTED_EVENT_TASK_STACK_SIZE
-	int "Event task stack size"
-	default 16384 
+config WIFI_ESP_HOSTED_CP_ESP32C5
+	bool "ESP32-C5"
 
-config WIFI_ESP_HOSTED_EVENT_TASK_POLL_MS
-	int "Event task poll rate in ms"
-	default 20
+config WIFI_ESP_HOSTED_CP_ESP32C6
+	bool "ESP32-C6"
+
+config WIFI_ESP_HOSTED_CP_ESP32C61
+	bool "ESP32-C61"
+
+endchoice
+
+config WIFI_ESP_HOSTED_THREAD_PRIORITY
+	int "Priority of esp-hosted threads"
+	default 5
+	help
+	  Preemptive priority given to every thread the esp-hosted stack
+	  creates (SDIO RX/TX, RPC, event dispatch). Upstream priorities are
+	  FreeRTOS-scaled and are ignored.
+
+config WIFI_ESP_HOSTED_THREAD_POOL_SIZE
+	int "Number of esp-hosted thread slots"
+	default 8
+	help
+	  Threads the upstream stack creates at runtime (SDIO read/write/
+	  process, RPC RX/TX, one-shot init) run in a static pool of slots,
+	  so their stacks are reserved at build time.
+
+config WIFI_ESP_HOSTED_THREAD_STACK_SIZE
+	int "Stack size of each esp-hosted thread slot"
+	default 4096
+	help
+	  Must be at least the largest stack the upstream stack requests
+	  (CONFIG_ESP_HOSTED_HOST_DEFLT_TASK_STACK_BYTES upstream, 4096).
+
+config WIFI_ESP_HOSTED_EVENT_STACK_SIZE
+	int "esp_event dispatcher stack size"
+	default 4096
+	help
+	  Wi-Fi events (connected, scan done, ...) are delivered to the Zephyr
+	  driver from this thread.
+
+config WIFI_ESP_HOSTED_EVENT_QUEUE_DEPTH
+	int "esp_event queue depth"
+	default 16
+
+config WIFI_ESP_HOSTED_TIMER_STACK_SIZE
+	int "esp_timer dispatcher stack size"
+	default 2048
+	help
+	  esp_timer callbacks (RPC timeouts, statistics) run on this thread.
+
+config WIFI_ESP_HOSTED_SDIO_USE_IRQ
+	bool "Use the SDIO card interrupt"
+	default y
+	help
+	  Wait for the co-processor's SDIO card interrupt (DAT1) instead of
+	  polling. The poll interval below is kept as a safety net either way.
+
+config WIFI_ESP_HOSTED_SDIO_POLL_MS
+	int "SDIO interrupt poll interval (ms)"
+	default 100 if WIFI_ESP_HOSTED_SDIO_USE_IRQ
+	default 5
+	help
+	  Upper bound on how long the RX thread waits before checking the
+	  co-processor's interrupt register without a card interrupt.
+
+config WIFI_ESP_HOSTED_RESET_HOLD_MS
+	int "Co-processor reset pulse width (ms)"
+	default 200
+
+config WIFI_ESP_HOSTED_BOOT_WAIT_MS
+	int "Co-processor boot time after reset (ms)"
+	default 1500
+	help
+	  Time the co-processor needs after reset before it answers SDIO
+	  enumeration.
 
 config WIFI_ESP_HOSTED_AP_CLIENTS_MAX
 	int "Max number of AP clients"
@@ -41,4 +119,15 @@ config WIFI_ESP_HOSTED_AP_CHANNEL_DEF
 	int "Default AP channel"
 	default 9
 
-endif
+config WIFI_ESP_HOSTED_SCAN_MAX_APS
+	int "Maximum number of scan results reported"
+	default 20
+
+config WIFI_ESP_HOSTED_UPSTREAM_LOG_LEVEL
+	int "Log level of the upstream esp-hosted stack"
+	range 0 5
+	default 3
+	help
+	  0 none, 1 error, 2 warning, 3 info, 4 debug, 5 verbose.
+
+endif # WIFI_ESP_HOSTED_SDIO
